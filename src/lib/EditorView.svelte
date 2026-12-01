@@ -8,7 +8,8 @@
   let text = $state('');
   let original = $state('');
   let error = $state<string | null>(null);
-  let loaded = $state(false);
+  /** True only after the item text was loaded; saving before that would store the empty placeholder. */
+  let editable = $state(false);
   const dirty = $derived(text !== original);
 
   onMount(async () => {
@@ -16,14 +17,17 @@
       const item = await api.getItem(id);
       if (!item) error = 'This item no longer exists.';
       else if (item.kind !== 'text') error = 'Only text items can be edited.';
-      else text = original = item.text ?? '';
+      else {
+        text = original = item.text ?? '';
+        editable = true;
+      }
     } catch (e) {
       error = errorText(e);
     }
-    loaded = true;
   });
 
   async function save(close: boolean) {
+    if (!editable) return;
     try {
       // Typing may continue while the save is in flight; only what was sent is saved.
       const submitted = text;
@@ -56,7 +60,7 @@
   <!-- svelte-ignore a11y_autofocus -->
   <textarea
     bind:value={text}
-    disabled={!loaded || (!!error && !original)}
+    disabled={!editable}
     class="scrollbar-thin flex-1 resize-none bg-zinc-900 p-3 font-mono text-[13px] leading-relaxed text-zinc-100 outline-none"
     spellcheck="false"
     autofocus
@@ -69,7 +73,7 @@
     </button>
     <button
       class="rounded bg-sky-600 px-3 py-1 text-sm text-white hover:bg-sky-500 disabled:opacity-40"
-      disabled={!dirty}
+      disabled={!dirty || !editable}
       onclick={() => save(true)}
     >
       Save
