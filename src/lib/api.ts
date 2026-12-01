@@ -18,7 +18,7 @@ export type PasteOutcome = { pasted: boolean; notice: string | null };
 export type BufferState = { text: string; enabled: boolean };
 export type BufferSave = { status: 'saved'; text: string } | { status: 'conflict'; current: string };
 export type ToolsMode = 'revolver' | 'palette';
-export type ToolsState = { mode: ToolsMode | ''; entries: string[]; index: number | null };
+export type ToolsState = { mode: ToolsMode | ''; entries: string[]; labels: (string | null)[]; generation: number; index: number | null };
 export type AppInfo = { hotkey: string; revolverNextHotkey: string; revolverPrevHotkey: string; accessibility: boolean; version: string };
 
 export const api = {
@@ -42,7 +42,7 @@ export const api = {
   deleteItems: (ids: number[]) => invoke<void>('delete_items', { ids }),
   openTools: (mode: ToolsMode, ids: number[]) => invoke<number>('open_tools', { mode, ids }),
   toolsState: () => invoke<ToolsState>('tools_state'),
-  toolsPick: (index: number) => invoke<void>('tools_pick', { index }),
+  toolsPick: (index: number, generation: number) => invoke<void>('tools_pick', { index, generation }),
   toolsSetMode: (mode: ToolsMode) => invoke<void>('tools_set_mode', { mode }),
   revolverStep: (forward: boolean) => invoke<void>('revolver_step_command', { forward }),
   stopRevolver: () => invoke<void>('stop_revolver'),

@@ -47,6 +47,23 @@ Press **⌥⌘V** to open the history, then click an item (or press ↵) to past
 - **Copy buffer**: turn on "Save copies to the copy buffer" (menu bar or the panel header). Every text you copy is
   appended to the buffer, one per line. Open the buffer window to edit it, copy it all, or export it to a file.
 
+## Command line
+
+Menu bar → **Install Command Line Tool…** links `/usr/local/bin/stashling`. Agents can use it too
+(`skills/stashling/SKILL.md` is an agent skill for it).
+
+```sh
+stashling add "some text"                    # add to the history (or pipe text into it)
+printf 'a\nb\n' | stashling add --lines      # one item per line
+stashling revolver one two three              # open the Revolver with these entries
+stashling palette --json --input items.json   # [{"label": "...", "text": "..."}] or ["..."]
+```
+
+The command drops a request into `~/Library/Application Support/com.cyberneura.stashling/inbox/` (readable only by
+you), which the app picks up within a second, or when it next starts. Revolver and Palette share one window, so of
+several requests queued while the app was not running only the last one stays on screen. There is no command that
+reads the history.
+
 ## AI chat
 
 The chat window talks to an AI CLI on your Mac:

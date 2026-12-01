@@ -5,7 +5,7 @@
   import { api, errorText, formatHotkey, type ToolsMode, type ToolsState } from './api';
   import { tooltip } from './tooltip';
 
-  let tools = $state<ToolsState>({ mode: '', entries: [], index: null });
+  let tools = $state<ToolsState>({ mode: '', entries: [], labels: [], generation: 0, index: null });
   let hotkeys = $state({ next: '⌘B', prev: '⌘⇧B' });
   let revolverOn = $state(false);
   let message = $state<{ text: string; error: boolean } | null>(null);
@@ -38,7 +38,7 @@
 
   async function pick(index: number) {
     try {
-      await api.toolsPick(index);
+      await api.toolsPick(index, tools.generation);
       copied = index;
       if (tools.mode === 'palette' || !revolverOn) flash('Copied');
       await refresh();
@@ -122,7 +122,10 @@
         onclick={() => pick(index)}
       >
         <span class="w-6 shrink-0 pt-0.5 text-right text-[10px] text-zinc-500">{index + 1}</span>
-        <span class="line-clamp-2 min-w-0 flex-1 font-mono text-xs break-all">{oneLine(entry)}</span>
+        <span class="flex min-w-0 flex-1 flex-col">
+          {#if tools.labels[index]}<span class="truncate text-xs font-semibold text-zinc-200">{tools.labels[index]}</span>{/if}
+          <span class="line-clamp-2 font-mono text-xs break-all {tools.labels[index] ? 'text-zinc-400' : ''}">{oneLine(entry)}</span>
+        </span>
         {#if current}<i class="bi {tools.mode === 'revolver' ? 'bi-caret-left-fill' : 'bi-check2'} text-sky-300"></i>{/if}
       </button>
     {:else}

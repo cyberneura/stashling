@@ -28,11 +28,15 @@ src-tauri/src/
   text_tools.rs           分割・reflow (home-files/rust/reflow-clipboard-text の移植)・日本語判定
   revolver.rs             clipboard-revolver (エントリを順番にコピー)
   keytype.rs              1 文字ずつキー入力する Type 機能 (pbtype の移植。US 配列のキーコード表)
+  cli.rs                  `stashling add / revolver / palette` (Tauri を組み立てる前に処理して終了する)
+  inbox.rs                CLI → アプリの受け渡し (アプリデータの inbox/ に JSON を置き、監視ループが拾って消す)
+  cli_install.rs          /usr/local/bin/stashling へのリンク作成 (queryfolio の移植)
   chat_agent.rs           チャットの AI (Claude Code / Codex / fm) を子プロセスで起動し、標準入出力を chat ウインドウへ中継
 src/lib/chat/             チャット画面 (ChatView / ChatLog / ChatQuestion) と会話の状態 (chat.svelte.ts)
 src/lib/ToolsView.svelte Tools ウインドウ (Revolver / Palette を切り替えて使い回す)
 src/lib/tooltip.ts        自作ツールチップ (`use:tooltip`)。title 属性は表示が遅いので使わない
 vendor/beckwell-ai-chat/  チャットエンジン (git submodule)。`$ai-chat/...` で import する
+skills/stashling/         エージェントスキル (~/.claude/skills/stashling からリンク)
 ```
 
 ## 重要な設計判断
@@ -51,6 +55,7 @@ vendor/beckwell-ai-chat/  チャットエンジン (git submodule)。`$ai-chat/.
 - Type (⌨) は ASCII (キーボードの文字) だけの項目に出す。カウントダウンの間に入力先を前面に出してもらい、
   その時の前面のアプリへ打つ (宛先は確かめない)。Shift を先に押して長めに保持し、キーのイベントにも Shift フラグを
   立てる (遅い VNC で大文字が小文字になるのを防ぐ。pbtype と同じ)
+- CLI には履歴を読み出すコマンドを作らない (パスワードも入っているので、エージェントに読ませない)
 - `config_override_command` は AI 機能を初めて使う時にだけ実行する (起動時に 1Password を叩かない)
 
 ## AI チャット
