@@ -20,7 +20,7 @@ Press **⌥⌘V** to open the history, then click an item (or press ↵) to past
 | ¶ | Join wrapped lines (local), or **Smart join** (local join + AI cleanup) | Smart join: **AI** |
 | ↻ | Revolver: each ⌘B copies the next line, ⌘⇧B the previous one | No |
 | 文A | Translate (Japanese ↔ English by default) | **AI** |
-| 💬 | Start a chat in Beckwell with the text prefilled | **AI** |
+| 💬 | Chat about the text with Claude Code, Codex or fm (see below) | **AI** |
 | 🗑 | Delete | No |
 
   Every action that sends the text to an AI provider has a gold **AI** badge, so you do not send secrets by accident.
@@ -29,6 +29,24 @@ Press **⌥⌘V** to open the history, then click an item (or press ↵) to past
 
 - **Copy buffer**: turn on "Save copies to the copy buffer" (menu bar or the panel header). Every text you copy is
   appended to the buffer, one per line. Open the buffer window to edit it, copy it all, or export it to a file.
+
+## AI chat
+
+The chat window talks to an AI CLI on your Mac:
+
+- **Claude Code** (`claude`) and **Codex** (`codex`): installed and signed in. Stashling starts them through your
+  login shell, so they are found on your usual `PATH`.
+- **fm** (Apple Foundation Models): ships with macOS 27 and later, runs on the Mac, no sign-in.
+ The chat engine is
+[beckwell-ai-chat](https://github.com/cyberneura/beckwell-ai-chat) (a git submodule in `vendor/`).
+
+- The clipboard item is sent with the first message; the AI is told to treat it as data, not instructions.
+- Code blocks and answers can be copied or added to the clipboard history.
+- By default the CLI runs isolated from your settings: no MCP servers, hooks or permission rules. Claude Code gets
+  no tools at all and does not save the session; Codex runs read-only without its command tools.
+  "Use my CLI settings" turns this off: your tools, MCP servers and hooks become available, some of them outside
+  the sandbox, and the CLI keeps its usual session history.
+- Opening the chat on another item reuses the window and starts a new conversation.
 
 ## Keyboard shortcuts (history panel)
 
@@ -71,7 +89,6 @@ ai:
   # api_key: sk-...                   # or OPENAI_API_KEY / ANTHROPIC_API_KEY
   translate_to: auto                  # auto = Japanese <-> English, or e.g. "Korean"
 
-beckwell_path: /usr/local/bin/beckwell
 
 # YAML printed by this command is merged over the file. It runs the first time an AI feature is used,
 # so starting Stashling never triggers a 1Password prompt.
@@ -85,6 +102,7 @@ Commands run with `/bin/zsh -lc`, time out after 60 seconds, and their output ca
 Requirements: macOS, Rust, Node.js 22.12+, pnpm.
 
 ```sh
+git submodule update --init
 pnpm install
 pnpm tauri dev                     # run
 cd src-tauri && cargo test         # Rust unit tests

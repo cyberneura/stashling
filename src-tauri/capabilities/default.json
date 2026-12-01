@@ -2,6 +2,6 @@
   "$schema": "../gen/schemas/desktop-schema.json",
   "identifier": "default",
   "description": "All Stashling windows talk only to the app's own commands.",
-  "windows": ["main", "editor-*", "buffer"],
+  "windows": ["main", "editor-*", "buffer", "chat"],
   "permissions": ["core:default", "core:window:allow-close"]
 }

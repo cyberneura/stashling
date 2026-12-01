@@ -3825,10 +3825,11 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stashling"
-version = "0.1.0"
+version = "0.2.0"
 dependencies = [
  "core-foundation",
  "core-graphics 0.24.0",
+ "libc",
  "objc2",
  "objc2-foundation",
  "reqwest 0.12.28",
@@ -3843,6 +3844,7 @@ dependencies = [
  "tauri-plugin-global-shortcut",
  "tauri-plugin-single-instance",
  "tokio",
+ "toml 0.8.2",
 ]
 
 [[package]]

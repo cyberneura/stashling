@@ -39,9 +39,6 @@ ai:
                             # or provide it through config_override_command
   translate_to: auto        # auto = Japanese <-> English
 
-# Beckwell CLI used by "Chat with AI".
-beckwell_path: /usr/local/bin/beckwell
-
 # YAML printed by this command is merged over this file (run on first AI use).
 # config_override_command: op read "op://development/stashling/config-yaml"
 "#;
@@ -71,7 +68,6 @@ pub struct Config {
     pub max_items: i64,
     pub commands: Vec<UserCommand>,
     pub ai: AiConfig,
-    pub beckwell_path: String,
     #[serde(skip_serializing)]
     pub config_override_command: Option<String>,
 }
@@ -85,7 +81,6 @@ impl Default for Config {
             max_items: 2000,
             commands: Vec::new(),
             ai: AiConfig::default(),
-            beckwell_path: "/usr/local/bin/beckwell".into(),
             config_override_command: None,
         }
     }
