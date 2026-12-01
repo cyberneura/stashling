@@ -26,9 +26,10 @@ src-tauri/src/
   config.rs               ~/.config/stashling/config.yaml と config_override_command
   ai.rs                   OpenAI / Anthropic 呼び出し (API キーは WebView に渡さない)
   text_tools.rs           分割・reflow (home-files/rust/reflow-clipboard-text の移植)・日本語判定
-  revolver.rs             clipboard-revolver (行ごとに順番にコピー)
+  revolver.rs             clipboard-revolver (エントリを順番にコピー)
   chat_agent.rs           チャットの AI (Claude Code / Codex / fm) を子プロセスで起動し、標準入出力を chat ウインドウへ中継
 src/lib/chat/             チャット画面 (ChatView / ChatLog / ChatQuestion) と会話の状態 (chat.svelte.ts)
+src/lib/ToolsView.svelte Tools ウインドウ (Revolver / Palette を切り替えて使い回す)
 src/lib/tooltip.ts        自作ツールチップ (`use:tooltip`)。title 属性は表示が遅いので使わない
 vendor/beckwell-ai-chat/  チャットエンジン (git submodule)。`$ai-chat/...` で import する
 ```
@@ -44,6 +45,8 @@ vendor/beckwell-ai-chat/  チャットエンジン (git submodule)。`$ai-chat/.
 - 分割・結合・翻訳の結果は新しい項目として先頭に追加し、元の項目は残す
 - 編集・コピーバッファは通常ウインドウ。開いている間だけ ActivationPolicy を Regular にする
   (フォーカスと Edit メニューの ⌘C/⌘V のため)
+- 一覧のチェックボックスで選んだ項目に、Revolver / Palette / 一括貼り付け / 一括削除ができる。Revolver と
+  Palette は `tools` ウインドウ 1 つを使い回し、閉じるとリボルバーも止める。1 件だけ選んだ時は行で分割する
 - `config_override_command` は AI 機能を初めて使う時にだけ実行する (起動時に 1Password を叩かない)
 
 ## AI チャット

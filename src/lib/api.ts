@@ -17,7 +17,9 @@ export type CommandOutput = { stdout: string; stderr: string; code: number | nul
 export type PasteOutcome = { pasted: boolean; notice: string | null };
 export type BufferState = { text: string; enabled: boolean };
 export type BufferSave = { status: 'saved'; text: string } | { status: 'conflict'; current: string };
-export type AppInfo = { hotkey: string; accessibility: boolean; version: string };
+export type ToolsMode = 'revolver' | 'palette';
+export type ToolsState = { mode: ToolsMode | ''; entries: string[]; index: number | null };
+export type AppInfo = { hotkey: string; revolverNextHotkey: string; revolverPrevHotkey: string; accessibility: boolean; version: string };
 
 export const api = {
   listItems: (query: string, offset: number, limit: number) =>
@@ -35,7 +37,13 @@ export const api = {
   listCommands: () => invoke<UserCommand[]>('list_commands'),
   runCommand: (id: number, index: number, name: string) =>
     invoke<CommandOutput>('run_command', { id, index, name }),
-  startRevolver: (id: number) => invoke<number>('start_revolver', { id }),
+  pasteItems: (ids: number[], paste: boolean) => invoke<PasteOutcome>('paste_items', { ids, paste }),
+  deleteItems: (ids: number[]) => invoke<void>('delete_items', { ids }),
+  openTools: (mode: ToolsMode, ids: number[]) => invoke<number>('open_tools', { mode, ids }),
+  toolsState: () => invoke<ToolsState>('tools_state'),
+  toolsPick: (index: number) => invoke<void>('tools_pick', { index }),
+  toolsSetMode: (mode: ToolsMode) => invoke<void>('tools_set_mode', { mode }),
+  revolverStep: (forward: boolean) => invoke<void>('revolver_step_command', { forward }),
   stopRevolver: () => invoke<void>('stop_revolver'),
   revolverStatus: () => invoke<string | null>('revolver_status'),
   openEditor: (id: number) => invoke<void>('open_editor', { id }),
@@ -50,6 +58,15 @@ export const api = {
   appInfo: () => invoke<AppInfo>('app_info'),
   openUrl: (url: string) => invoke<void>('open_url', { url }),
 };
+
+/** `Alt+Command+V` → `⌥⌘V`. */
+export function formatHotkey(spec: string): string {
+  const map: Record<string, string> = { alt: '⌥', option: '⌥', command: '⌘', cmd: '⌘', super: '⌘', shift: '⇧', control: '⌃', ctrl: '⌃' };
+  return spec
+    .split('+')
+    .map((k) => map[k.trim().toLowerCase()] ?? k.trim().toUpperCase())
+    .join('');
+}
 
 export function errorText(e: unknown): string {
   return typeof e === 'string' ? e : e instanceof Error ? e.message : String(e);

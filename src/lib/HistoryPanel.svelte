@@ -3,7 +3,7 @@
   import { listen } from '@tauri-apps/api/event';
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { tooltip } from './tooltip';
-  import { api, errorText, relativeTime, type CommandOutput, type Item, type UserCommand } from './api';
+  import { api, errorText, formatHotkey, relativeTime, type CommandOutput, type Item, type UserCommand } from './api';
 
   const PAGE = 100;
 
@@ -20,6 +20,15 @@
   let bufferOn = $state(false);
   let hotkey = $state('');
   let drag = $state<{ id: number; target: number } | null>(null);
+  /** Checked item ids. Bulk actions use them in list order. */
+  let checked = $state<Set<number>>(new Set());
+  /** Ids the Delete button was armed for; a second click deletes exactly these. */
+  let armedDelete = $state<number[] | null>(null);
+  let revolverKeys = $state('⌘B / ⌘⇧B');
+  const checkedIds = $derived(items.filter((i) => checked.has(i.id)).map((i) => i.id));
+  const confirmDelete = $derived(
+    armedDelete !== null && armedDelete.join(',') === checkedIds.join(',')
+  );
 
   let searchEl: HTMLInputElement | undefined = $state();
   let listEl: HTMLDivElement | undefined = $state();
@@ -60,6 +69,12 @@
       if (seq !== loadSeq) return;
       if (reset) {
         items = page;
+        // Only rows on screen stay checked, so a bulk action never touches items
+        // the user cannot see (hidden by a search or pushed out by new copies).
+        const visible = new Set(page.map((i) => i.id));
+        if ([...checked].some((id) => !visible.has(id))) {
+          checked = new Set([...checked].filter((id) => visible.has(id)));
+        }
       } else {
         const seen = new Set(items.map((i) => i.id));
         items = [...items, ...page.filter((i) => !seen.has(i.id))];
@@ -78,6 +93,7 @@
     bufferOn = buf.enabled;
     revolver = rev;
     hotkey = info.hotkey;
+    revolverKeys = `${formatHotkey(info.revolverNextHotkey)} / ${formatHotkey(info.revolverPrevHotkey)}`;
   }
 
   onMount(() => {
@@ -169,9 +185,50 @@
     await run(item.id, () => api.chatItem(item.id));
   }
 
-  async function revolve(item: Item) {
-    const n = await run(item.id, () => api.startRevolver(item.id));
-    if (n) showNotice(`Revolver: ${n} lines`);
+  function toggleChecked(item: Item) {
+    const next = new Set(checked);
+    if (next.has(item.id)) next.delete(item.id);
+    else next.add(item.id);
+    checked = next;
+    armedDelete = null;
+  }
+
+  function clearChecked() {
+    checked = new Set();
+    armedDelete = null;
+  }
+
+  async function bulk<T>(action: () => Promise<T>): Promise<T | undefined> {
+    try {
+      return await action();
+    } catch (e) {
+      showNotice(errorText(e), true);
+      return undefined;
+    }
+  }
+
+  async function openTools(mode: 'revolver' | 'palette') {
+    const n = await bulk(() => api.openTools(mode, checkedIds));
+    if (n) clearChecked();
+  }
+
+  async function pasteChecked() {
+    const r = await bulk(() => api.pasteItems(checkedIds, true));
+    if (!r) return;
+    clearChecked();
+    if (r.notice) showNotice(r.notice, true);
+  }
+
+  // Two clicks: the first arms the button, so a stray click deletes nothing.
+  async function deleteChecked() {
+    // Re-arm whenever the selection changed since the first click.
+    if (!confirmDelete) {
+      armedDelete = checkedIds;
+      return;
+    }
+    const ids = armedDelete ?? [];
+    const done = await bulk(() => api.deleteItems(ids).then(() => true));
+    if (done) clearChecked();
   }
 
   async function runCommand(item: Item, index: number) {
@@ -204,6 +261,7 @@
       e.preventDefault();
       if (output) output = null;
       else if (menu) menu = null;
+      else if (checkedIds.length > 0) clearChecked();
       else api.closePanel();
       return;
     }
@@ -300,14 +358,6 @@
     return (item.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
   }
 
-  function formatHotkey(spec: string): string {
-    const map: Record<string, string> = { alt: '⌥', option: '⌥', command: '⌘', cmd: '⌘', super: '⌘', shift: '⇧', control: '⌃', ctrl: '⌃' };
-    return spec
-      .split('+')
-      .map((k) => map[k.trim().toLowerCase()] ?? k.trim().toUpperCase())
-      .join('');
-  }
-
   function lineCount(text: string | null): number {
     return text ? text.replace(/\n+$/, '').split('\n').length : 0;
   }
@@ -353,6 +403,25 @@
     </button>
   </div>
 
+  {#if checkedIds.length > 0}
+    <div class="flex items-center gap-1.5 border-b border-zinc-800 bg-sky-950/60 px-3 py-1.5 text-xs">
+      <span class="mr-1 text-sky-200">{checkedIds.length} selected</span>
+      <button class="sel" use:tooltip={`Copy them one by one with ${revolverKeys}`} onclick={() => openTools('revolver')}>
+        <i class="bi bi-arrow-repeat"></i>Revolver
+      </button>
+      <button class="sel" use:tooltip={"A window with one copy button per item"} onclick={() => openTools('palette')}>
+        <i class="bi bi-grid-3x2-gap"></i>Palette
+      </button>
+      <button class="sel" use:tooltip={"Paste the text items joined by new lines"} onclick={pasteChecked}>
+        <i class="bi bi-clipboard-check"></i>Paste all
+      </button>
+      <button class="sel {confirmDelete ? 'bg-red-600! text-white' : ''}" onclick={deleteChecked}>
+        <i class="bi bi-trash"></i>{confirmDelete ? `Delete ${checkedIds.length}?` : 'Delete'}
+      </button>
+      <button class="sel ml-auto" onclick={clearChecked}>Clear</button>
+    </div>
+  {/if}
+
   <div class="flex min-h-0 flex-1">
     <!-- list -->
     <div
@@ -367,7 +436,7 @@
         {/if}
         <div
           data-index={index}
-          class="row group relative flex cursor-pointer items-stretch gap-1 border-b border-zinc-800/70 py-1.5 pr-2 {selected === index ? 'bg-sky-700/60' : 'hover:bg-zinc-800'}"
+          class="row group relative flex min-h-[56px] cursor-pointer items-stretch gap-1 border-b border-zinc-800/70 py-1.5 pr-2 {selected === index ? 'bg-sky-700/60' : 'hover:bg-zinc-800'}"
           class:opacity-40={drag?.id === item.id}
           onclick={() => paste(item)}
           onmouseenter={() => !drag && (selected = index)}
@@ -376,7 +445,7 @@
           onkeydown={() => {}}
         >
           <div
-            class="flex w-5 shrink-0 cursor-grab items-center justify-center text-zinc-600 hover:text-zinc-300"
+            class="flex w-4 shrink-0 cursor-grab items-center justify-center text-zinc-600 hover:text-zinc-300"
             use:tooltip={"Drag to reorder"} aria-label="Drag to reorder"
             role="presentation"
             onpointerdown={(e) => startDrag(e, item)}
@@ -384,6 +453,22 @@
           >
             <i class="bi bi-grip-vertical"></i>
           </div>
+          <!-- A missed click pastes and closes the panel, so the label's hit area reaches over
+               the gaps, the row's vertical padding and the number column. Negative margins
+               cancel the padding, so the layout does not move. Its click must not reach the row. -->
+          <!-- svelte-ignore a11y_click_events_have_key_events, a11y_no_noninteractive_element_interactions -->
+          <label
+            class="relative z-[1] -my-1.5 -mr-6 -ml-1 flex shrink-0 cursor-pointer items-center justify-center py-1.5 pr-6 pl-1"
+            onclick={(e) => e.stopPropagation()}
+          >
+            <input
+              type="checkbox"
+              class="h-3.5 w-3.5 cursor-pointer accent-sky-500"
+              aria-label="Select for bulk actions"
+              checked={checked.has(item.id)}
+              onchange={() => toggleChecked(item)}
+            />
+          </label>
           <div class="w-4 shrink-0 pt-0.5 text-right text-[10px] text-zinc-500">
             {index < 9 ? index + 1 : ''}
           </div>
@@ -406,7 +491,7 @@
           </div>
 
           <!-- hover actions -->
-          <div class="hover-menu absolute right-2 bottom-1 z-10 gap-1.5" onclick={(e) => e.stopPropagation()} role="presentation">
+          <div class="hover-menu absolute right-2 bottom-1.5 z-10 gap-1.5" onclick={(e) => e.stopPropagation()} role="presentation">
             {#if item.kind === 'text'}
               <button class="fn hover:bg-sky-400!" use:tooltip={"Edit (⌘E)"} aria-label="Edit (⌘E)" onclick={() => api.openEditor(item.id)}>
                 <i class="bi bi-pencil-square"></i>
@@ -419,9 +504,6 @@
               </button>
               <button class="fn hover:bg-teal-400!" use:tooltip={"Join lines"} aria-label="Join lines" onclick={(e) => openMenu(e, item, 'join')}>
                 <i class="bi bi-text-paragraph"></i>
-              </button>
-              <button class="fn hover:bg-amber-400!" use:tooltip={"Revolver: copy line by line with ⌘B / ⌘⇧B"} aria-label="Revolver: copy line by line with ⌘B / ⌘⇧B" onclick={() => revolve(item)}>
-                <i class="bi bi-arrow-repeat"></i>
               </button>
               <button class="fn ai hover:bg-yellow-300!" use:tooltip={"Translate (sends the text to the AI provider)"} aria-label="Translate (sends the text to the AI provider)" onclick={() => translate(item)}>
                 <i class="bi bi-translate"></i><span class="ai-mark">AI</span>
@@ -437,7 +519,7 @@
 
           {#if menu?.id === item.id}
             <div
-              class="absolute right-2 {menu.below ? 'top-full -mt-1' : 'bottom-9'} z-30 min-w-52 rounded-lg border border-zinc-600 bg-zinc-800 py-1 text-sm shadow-xl"
+              class="absolute right-2 {menu.below ? 'top-full -mt-1' : 'bottom-7'} z-30 min-w-52 rounded-lg border border-zinc-600 bg-zinc-800 py-1 text-sm shadow-xl"
               onclick={(e) => e.stopPropagation()}
               role="menu"
               tabindex="-1"
@@ -522,18 +604,21 @@
 <style>
   @reference "tailwindcss";
   .fn {
-    @apply relative flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-zinc-200 text-sm text-zinc-900 transition-colors;
+    @apply relative flex h-5 w-5 cursor-pointer items-center justify-center rounded-full bg-zinc-200 text-sm text-zinc-900 transition-colors;
   }
   .fn.ai {
     box-shadow: 0 0 0 1.5px var(--ai);
   }
   .ai-mark {
-    @apply absolute -top-1 -right-1.5 rounded px-0.5 text-[8px] leading-tight font-bold text-zinc-900;
+    @apply absolute -top-1.5 -right-2 rounded px-0.5 text-[7px] leading-tight font-bold text-zinc-900;
     background: var(--ai);
   }
   .ai-inline {
     @apply ml-auto rounded px-1 text-[9px] font-bold text-zinc-900;
     background: var(--ai);
+  }
+  .sel {
+    @apply flex cursor-pointer items-center gap-1 rounded-md bg-zinc-800 px-2 py-0.5 text-zinc-200 hover:bg-zinc-700;
   }
   .mi {
     @apply flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left hover:bg-sky-700;

@@ -239,6 +239,21 @@ impl Store {
         Ok(path.flatten())
     }
 
+    /// Deletes all `ids` in one transaction (all or nothing); returns image paths of deleted rows.
+    pub fn delete_many(&self, ids: &[i64]) -> rusqlite::Result<Vec<String>> {
+        let tx = self.conn.unchecked_transaction()?;
+        let mut paths = Vec::new();
+        for id in ids {
+            let path: Option<Option<String>> = tx
+                .query_row("SELECT image_path FROM items WHERE id = ?1", [id], |r| r.get(0))
+                .optional()?;
+            tx.execute("DELETE FROM items WHERE id = ?1", [id])?;
+            paths.extend(path.flatten());
+        }
+        tx.commit()?;
+        Ok(paths)
+    }
+
     /// Moves `id` so it sits directly below `above_id` (or at the very top
     /// when `above_id` is None), in display order (sort_key DESC).
     pub fn move_item(&self, id: i64, above_id: Option<i64>) -> rusqlite::Result<()> {
@@ -442,6 +457,23 @@ mod tests {
         assert_eq!(list.last().unwrap(), "bottom");
         assert_eq!(list.len(), 82);
         let _ = bottom;
+    }
+
+    #[test]
+    fn delete_many_removes_all_and_returns_image_paths() {
+        // Arrange
+        let s = Store::open_in_memory().unwrap();
+        let a = add_text(&s, "a");
+        let img = s
+            .add(NewContent::Image { path: "/img/x.png", hash: "hx", width: 1, height: 1 }, None)
+            .unwrap()
+            .0;
+        add_text(&s, "c");
+        // Act
+        let paths = s.delete_many(&[a.id, img.id, 9999]).unwrap();
+        // Assert
+        assert_eq!(paths, vec!["/img/x.png".to_string()]);
+        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["c"]);
     }
 
     #[test]

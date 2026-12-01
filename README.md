@@ -18,7 +18,6 @@ Press **⌥⌘V** to open the history, then click an item (or press ↵) to past
 | `>_` | Run a command from `config.yaml` with the text as `$1` | Only if your command does |
 | ✂ | Split into items by line, or by blank line | No |
 | ¶ | Join wrapped lines (local), or **Smart join** (local join + AI cleanup) | Smart join: **AI** |
-| ↻ | Revolver: each ⌘B copies the next line, ⌘⇧B the previous one | No |
 | 文A | Translate (Japanese ↔ English by default) | **AI** |
 | 💬 | Chat about the text with Claude Code, Codex or fm (see below) | **AI** |
 | 🗑 | Delete | No |
@@ -26,6 +25,17 @@ Press **⌥⌘V** to open the history, then click an item (or press ↵) to past
   Every action that sends the text to an AI provider has a gold **AI** badge, so you do not send secrets by accident.
   Results of split, join and translate are added at the top and the original is kept. As with copying, a result
   identical to an existing item moves that item to the top instead of adding a duplicate.
+
+- **Select several items** with the checkbox at the left of each row. A bar appears with:
+  - **Revolver**: opens the Tools window; each ⌘B copies the next entry, ⌘⇧B the previous one, from any app.
+    Click an entry to jump to it. Closing the window stops the revolver.
+  - **Palette**: the same Tools window with one copy button per entry.
+  - **Paste all**: pastes the selected text items joined by new lines (images are skipped).
+  - **Delete**: click twice to delete the selected items.
+
+  When only one item is selected, Revolver and Palette split it into lines. Images are skipped by Revolver,
+  Palette and Paste all. Only rows shown in the list stay selected (a search clears the others). Esc clears the
+  selection.
 
 - **Copy buffer**: turn on "Save copies to the copy buffer" (menu bar or the panel header). Every text you copy is
   appended to the buffer, one per line. Open the buffer window to edit it, copy it all, or export it to a file.
