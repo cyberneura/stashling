@@ -57,6 +57,14 @@ pub unsafe fn convert(ns_window: *mut c_void) -> bool {
         object_setClass(window.cast(), std::ptr::from_ref(panel_class()).cast());
         let style: usize = msg_send![window, styleMask];
         let _: () = msg_send![window, setStyleMask: style | STYLE_NONACTIVATING_PANEL];
+        // NSPanel sets this flag only in its initializer, and setStyleMask: does not
+        // touch it, so after the class swap a click on the panel would still activate
+        // Stashling (and the ⌘V would land in it). Private, hence the check.
+        let prevents_activation = sel!(_setPreventsActivation:);
+        let responds: Bool = msg_send![window, respondsToSelector: prevents_activation];
+        if responds.as_bool() {
+            let _: () = msg_send![window, _setPreventsActivation: Bool::YES];
+        }
         let _: () = msg_send![window, setCollectionBehavior: COLLECTION_BEHAVIOR];
         let _: () = msg_send![window, setLevel: LEVEL];
         // A panel hides when its app deactivates by default; this app never activates.

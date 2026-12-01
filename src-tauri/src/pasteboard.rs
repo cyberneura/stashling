@@ -199,6 +199,17 @@ pub fn frontmost_pid() -> i32 {
     })
 }
 
+/// Activates the app with `pid`. Call on the main thread.
+pub fn activate_pid(pid: i32) {
+    autoreleasepool(|_| unsafe {
+        let app: *mut AnyObject =
+            msg_send![class!(NSRunningApplication), runningApplicationWithProcessIdentifier: pid];
+        if !app.is_null() {
+            let _: Bool = msg_send![app, activateWithOptions: 0usize];
+        }
+    })
+}
+
 #[link(name = "ApplicationServices", kind = "framework")]
 unsafe extern "C" {
     fn AXIsProcessTrusted() -> bool;

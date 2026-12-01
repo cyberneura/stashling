@@ -1,6 +1,6 @@
 [package]
 name = "stashling"
-version = "0.5.0"
+version = "0.6.0"
 description = "Clipboard history in the macOS menu bar"
 edition = "2021"
 publish = false
@@ -30,3 +30,4 @@ objc2 = "0.6"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSGeometry", "NSString", "NSValue"] }
 core-graphics = "0.24"
 core-foundation = "0.10"
+objc2-service-management = { version = "0.3.2", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
