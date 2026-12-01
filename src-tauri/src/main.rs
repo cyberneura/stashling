@@ -998,6 +998,11 @@ fn show_panel_on_main(app: &AppHandle) {
     };
     position_panel(app, &window);
     let state = app.state::<AppState>();
+    // The panel takes the keys without changing the frontmost app, so typing
+    // would continue into its search field (and Return would paste).
+    if state.typing.load(Ordering::SeqCst) {
+        state.typing_cancel.store(true, Ordering::SeqCst);
+    }
     // The panel does not activate Stashling, so this is still the user's app.
     state
         .paste_target_pid
