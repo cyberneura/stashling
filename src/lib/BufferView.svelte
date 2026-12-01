@@ -30,11 +30,22 @@
     };
   });
 
-  /** Returns true when the text on screen is now saved. */
   // Set after a conflict: the next save overwrites, as the message says.
   let overwriteNext = false;
 
-  async function persist(force = false): Promise<boolean> {
+  // Saves run one at a time: each sends `saved` as its base, so two overlapping
+  // saves would both use the old base and the second would duplicate the first's edits.
+  let queue: Promise<unknown> = Promise.resolve();
+
+  /** Returns true when the text on screen is now saved. */
+  function persist(force = false): Promise<boolean> {
+    const run = queue.then(() => persistNow(force));
+    queue = run;
+    return run;
+  }
+
+  async function persistNow(force: boolean): Promise<boolean> {
+    if (!force && text === saved) return true;
     try {
       const submitted = text;
       const r = await api.bufferSave(saved, submitted, force || overwriteNext);
