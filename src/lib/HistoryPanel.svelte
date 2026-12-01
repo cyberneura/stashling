@@ -196,6 +196,9 @@
       return;
     }
     if (output) return;
+    // A focused control (menu entry, action button) handles Enter itself.
+    const target = e.target as HTMLElement | null;
+    if (e.key === 'Enter' && target !== searchEl && target?.closest('button, a, select, textarea, input')) return;
     if (e.key === 'ArrowDown') {
       e.preventDefault();
       selected = Math.min(items.length - 1, selected + 1);
