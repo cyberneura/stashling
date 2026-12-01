@@ -3,6 +3,7 @@
 mod ai;
 mod chat_agent;
 mod config;
+mod keytype;
 #[cfg(target_os = "macos")]
 mod panel;
 #[cfg(target_os = "macos")]
@@ -66,11 +67,15 @@ struct AppState {
     has_key: AtomicBool,
     /// App that was frontmost when the panel opened; ⌘V is sent only if it still is.
     paste_target_pid: AtomicI32,
+    /// Set while the "Type" action runs; setting `typing_cancel` stops it.
+    typing: AtomicBool,
+    typing_cancel: std::sync::Arc<AtomicBool>,
 }
 
 struct TrayItems {
     buffer: CheckMenuItem<Wry>,
     revolver_stop: MenuItem<Wry>,
+    typing_stop: MenuItem<Wry>,
 }
 
 type CmdResult<T> = Result<T, String>;
@@ -644,6 +649,100 @@ async fn run_command(app: AppHandle, id: i64, index: usize, name: String) -> Cmd
     })
 }
 
+// ---------------------------------------------------------------- typing
+
+fn set_tray_title(app: &AppHandle, title: Option<String>) {
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_title(title.as_deref());
+    }
+}
+
+/// Types the item key by key after a countdown, for windows that refuse a
+/// paste (VNC, password prompts). Only items made of keyboard characters.
+#[tauri::command]
+fn type_item(app: AppHandle, state: State<'_, AppState>, id: i64) -> CmdResult<()> {
+    let text = load_text(&state, id)?;
+    if !keytype::typeable(&text) {
+        return Err("Only text made of keyboard (ASCII) characters can be typed".into());
+    }
+    if !pasteboard::accessibility_trusted(false) {
+        pasteboard::accessibility_trusted(true);
+        return Err(
+            "Allow Stashling in System Settings > Privacy & Security > Accessibility to type.".into(),
+        );
+    }
+    if state.typing.swap(true, Ordering::SeqCst) {
+        return Err("Already typing. Stop it from the menu bar first.".into());
+    }
+    state.typing_cancel.store(false, Ordering::SeqCst);
+    let (delay, interval) = {
+        let cfg = state.config.lock().unwrap();
+        // At least 1 s: the panel hides only after this command returns, and a
+        // key sent before that would land in the panel itself.
+        (cfg.type_delay_seconds.max(1), cfg.type_interval_ms.max(10))
+    };
+    set_typing_stop_enabled(&app, true);
+    hide_panel(&app);
+    let cancel = state.typing_cancel.clone();
+    let worker = app.clone();
+    let spawned = std::thread::Builder::new()
+        .name("type".into())
+        .spawn(move || run_typing(&worker, &text, delay, interval, &cancel));
+    if let Err(e) = spawned {
+        finish_typing(&app, None);
+        return Err(format!("Cannot start typing: {e}"));
+    }
+    Ok(())
+}
+
+fn set_typing_stop_enabled(app: &AppHandle, enabled: bool) {
+    if let Some(items) = app.try_state::<TrayItems>() {
+        let _ = items.typing_stop.set_enabled(enabled);
+    }
+}
+
+fn run_typing(app: &AppHandle, text: &str, delay: u64, interval: u64, cancel: &AtomicBool) {
+    // The countdown leaves time to bring the target window to the front.
+    for left in (1..=delay).rev() {
+        set_tray_title(app, Some(format!("⌨ {left}")));
+        if !keytype::wait(Duration::from_secs(1), cancel) {
+            return finish_typing(app, Some("⌨ stopped"));
+        }
+    }
+    set_tray_title(app, Some("⌨ typing".into()));
+    let target = pasteboard::frontmost_pid();
+    let result = keytype::type_text(text, Duration::from_millis(interval), cancel, || {
+        pasteboard::frontmost_pid() == target
+    });
+    let outcome = match result {
+        Ok(keytype::Typed::Done) => None,
+        Ok(keytype::Typed::Cancelled) => Some("⌨ stopped"),
+        Ok(keytype::Typed::FocusLost) => {
+            notify_error(app, "Typing stopped: the focus moved to another app".into());
+            Some("⌨ stopped")
+        }
+        Err(e) => {
+            notify_error(app, format!("Typing failed: {e}"));
+            Some("⌨ failed")
+        }
+    };
+    finish_typing(app, outcome);
+}
+
+/// Shows `outcome` in the menu bar for a moment, then restores the menu and the
+/// revolver status. The typing flag is cleared last so a new run cannot be
+/// overwritten by this one's cleanup.
+fn finish_typing(app: &AppHandle, outcome: Option<&str>) {
+    if let Some(text) = outcome {
+        set_tray_title(app, Some(text.into()));
+        std::thread::sleep(Duration::from_secs(2));
+    }
+    set_typing_stop_enabled(app, false);
+    let state = app.state::<AppState>();
+    state.typing.store(false, Ordering::SeqCst);
+    refresh_revolver_ui(app);
+}
+
 // ---------------------------------------------------------------- revolver
 
 fn revolver_title(r: &Revolver) -> Option<String> {
@@ -656,8 +755,9 @@ fn revolver_title(r: &Revolver) -> Option<String> {
 fn refresh_revolver_ui(app: &AppHandle) {
     let state = app.state::<AppState>();
     let title = revolver_title(&state.revolver.lock().unwrap());
-    if let Some(tray) = app.tray_by_id("main") {
-        let _ = tray.set_title(title.as_deref());
+    // While typing, the menu bar shows the countdown instead.
+    if !state.typing.load(Ordering::SeqCst) {
+        set_tray_title(app, title.clone());
     }
     if let Some(items) = app.try_state::<TrayItems>() {
         let _ = items.revolver_stop.set_enabled(title.is_some());
@@ -1113,6 +1213,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     )?;
     let buffer_open = MenuItem::with_id(app, "buffer_open", "Open Copy Buffer…", true, None::<&str>)?;
     let revolver_stop = MenuItem::with_id(app, "revolver_stop", "Stop Revolver", false, None::<&str>)?;
+    let typing_stop = MenuItem::with_id(app, "typing_stop", "Stop Typing", false, None::<&str>)?;
     let config_open = MenuItem::with_id(app, "config_open", "Edit Config…", true, None::<&str>)?;
     let config_reload = MenuItem::with_id(app, "config_reload", "Reload Config", true, None::<&str>)?;
     let accessibility = MenuItem::with_id(
@@ -1132,6 +1233,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             &buffer,
             &buffer_open,
             &revolver_stop,
+            &typing_stop,
             &sep()?,
             &config_open,
             &config_reload,
@@ -1143,6 +1245,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     app.manage(TrayItems {
         buffer: buffer.clone(),
         revolver_stop: revolver_stop.clone(),
+        typing_stop: typing_stop.clone(),
     });
     TrayIconBuilder::with_id("main")
         .tooltip("Stashling")
@@ -1157,6 +1260,11 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             }
             "buffer_open" => open_buffer(app.clone()),
             "revolver_stop" => stop_revolver_inner(app),
+            "typing_stop" => {
+                app.state::<AppState>()
+                    .typing_cancel
+                    .store(true, Ordering::SeqCst);
+            }
             "config_open" => {
                 let _ = std::process::Command::new("open")
                     .arg("-t")
@@ -1216,6 +1324,7 @@ fn main() {
             list_commands,
             run_command,
             paste_items,
+            type_item,
             delete_items,
             open_tools,
             tools_state,
@@ -1276,6 +1385,8 @@ fn main() {
                 panel: AtomicBool::new(false),
                 has_key: AtomicBool::new(false),
                 paste_target_pid: AtomicI32::new(-1),
+                typing: AtomicBool::new(false),
+                typing_cancel: std::sync::Arc::new(AtomicBool::new(false)),
             });
 
             #[cfg(target_os = "macos")]

@@ -17,6 +17,7 @@ Press **⌥⌘V** to open the history, then click an item (or press ↵) to past
 | ✎ | Edit the text in an editor window | No |
 | `>_` | Run a command from `config.yaml` with the text as `$1` | Only if your command does |
 | ✂ | Split into items by line, or by blank line | No |
+| ⌨ | Type it key by key after a 3-second countdown (only items made of keyboard characters) | No |
 | ¶ | Join wrapped lines (local), or **Smart join** (local join + AI cleanup) | Smart join: **AI** |
 | 文A | Translate (Japanese ↔ English by default) | **AI** |
 | 💬 | Chat about the text with Claude Code, Codex or fm (see below) | **AI** |
@@ -25,6 +26,12 @@ Press **⌥⌘V** to open the history, then click an item (or press ↵) to past
   Every action that sends the text to an AI provider has a gold **AI** badge, so you do not send secrets by accident.
   Results of split, join and translate are added at the top and the original is kept. As with copying, a result
   identical to an existing item moves that item to the top instead of adding a duplicate.
+
+- **Type**: for windows that refuse a paste, such as a VNC viewer or a password prompt. After you press ⌨, bring
+  the target window to the front during the countdown shown in the menu bar; Stashling then types the text one key
+  at a time (like `pbtype`), holding Shift long enough for slow VNC links. Typing stops if the focus moves to another
+  app, so the rest of a password does not end up somewhere else. "Stop Typing" in the menu bar cancels it.
+  Keys follow the US layout, and Accessibility permission is required.
 
 - **Select several items** with the checkbox at the left of each row. A bar appears with:
   - **Revolver**: opens the Tools window; each ⌘B copies the next entry, ⌘⇧B the previous one, from any app.
@@ -86,6 +93,8 @@ hotkey: Alt+Command+V
 revolver_next_hotkey: Command+B       # registered only while the revolver runs
 revolver_prev_hotkey: Command+Shift+B
 max_items: 2000
+type_delay_seconds: 3                 # countdown before typing (at least 1)
+type_interval_ms: 100                 # per character; raise it for slow VNC links
 
 commands:                             # the item text is passed as $1
   - name: Word count

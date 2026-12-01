@@ -37,6 +37,7 @@ export const api = {
   listCommands: () => invoke<UserCommand[]>('list_commands'),
   runCommand: (id: number, index: number, name: string) =>
     invoke<CommandOutput>('run_command', { id, index, name }),
+  typeItem: (id: number) => invoke<void>('type_item', { id }),
   pasteItems: (ids: number[], paste: boolean) => invoke<PasteOutcome>('paste_items', { ids, paste }),
   deleteItems: (ids: number[]) => invoke<void>('delete_items', { ids }),
   openTools: (mode: ToolsMode, ids: number[]) => invoke<number>('open_tools', { mode, ids }),
@@ -66,6 +67,11 @@ export function formatHotkey(spec: string): string {
     .split('+')
     .map((k) => map[k.trim().toLowerCase()] ?? k.trim().toUpperCase())
     .join('');
+}
+
+/** Text made only of keys on a US keyboard; mirrors `keytype::typeable` in Rust. */
+export function isTypeable(text: string | null): boolean {
+  return !!text && /^[\x20-\x7e\t\r\n]+$/.test(text);
 }
 
 export function errorText(e: unknown): string {

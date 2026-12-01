@@ -3,7 +3,7 @@
   import { listen } from '@tauri-apps/api/event';
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { tooltip } from './tooltip';
-  import { api, errorText, formatHotkey, relativeTime, type CommandOutput, type Item, type UserCommand } from './api';
+  import { api, errorText, formatHotkey, isTypeable, relativeTime, type CommandOutput, type Item, type UserCommand } from './api';
 
   const PAGE = 100;
 
@@ -179,6 +179,10 @@
       selected = 0;
       showNotice('Translated as a new item');
     }
+  }
+
+  async function typeIt(item: Item) {
+    await run(item.id, () => api.typeItem(item.id));
   }
 
   async function chat(item: Item) {
@@ -505,6 +509,11 @@
               <button class="fn hover:bg-teal-400!" use:tooltip={"Join lines"} aria-label="Join lines" onclick={(e) => openMenu(e, item, 'join')}>
                 <i class="bi bi-text-paragraph"></i>
               </button>
+              {#if isTypeable(item.text)}
+                <button class="fn hover:bg-orange-300!" use:tooltip={"Type it key by key after a countdown (for VNC, password prompts)"} aria-label="Type it key by key after a countdown" onclick={() => typeIt(item)}>
+                  <i class="bi bi-keyboard"></i>
+                </button>
+              {/if}
               <button class="fn ai hover:bg-yellow-300!" use:tooltip={"Translate (sends the text to the AI provider)"} aria-label="Translate (sends the text to the AI provider)" onclick={() => translate(item)}>
                 <i class="bi bi-translate"></i><span class="ai-mark">AI</span>
               </button>

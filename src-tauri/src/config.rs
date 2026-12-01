@@ -20,6 +20,11 @@ hotkey: Alt+Command+V
 revolver_next_hotkey: Command+B
 revolver_prev_hotkey: Command+Shift+B
 
+# "Type" action: seconds to wait before typing (time to focus the target window),
+# and milliseconds per character. Slow links such as VNC may need a larger interval.
+type_delay_seconds: 3
+type_interval_ms: 100
+
 # Oldest items beyond this count are deleted.
 max_items: 2000
 
@@ -66,6 +71,8 @@ pub struct Config {
     pub revolver_next_hotkey: String,
     pub revolver_prev_hotkey: String,
     pub max_items: i64,
+    pub type_delay_seconds: u64,
+    pub type_interval_ms: u64,
     pub commands: Vec<UserCommand>,
     pub ai: AiConfig,
     #[serde(skip_serializing)]
@@ -79,6 +86,8 @@ impl Default for Config {
             revolver_next_hotkey: "Command+B".into(),
             revolver_prev_hotkey: "Command+Shift+B".into(),
             max_items: 2000,
+            type_delay_seconds: 3,
+            type_interval_ms: 100,
             commands: Vec::new(),
             ai: AiConfig::default(),
             config_override_command: None,
