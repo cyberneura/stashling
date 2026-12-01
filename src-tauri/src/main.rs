@@ -1,0 +1,1152 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod ai;
+mod config;
+#[cfg(target_os = "macos")]
+mod panel;
+#[cfg(target_os = "macos")]
+mod pasteboard;
+mod revolver;
+mod store;
+mod text_tools;
+
+use config::{Config, UserCommand};
+use pasteboard::Content;
+use revolver::Revolver;
+use serde::Serialize;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
+use std::sync::Mutex;
+use std::time::Duration;
+use store::{Item, NewContent, Store};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::tray::TrayIconBuilder;
+use tauri::{
+    AppHandle, Emitter, LogicalPosition, Manager, State, WebviewUrl, WebviewWindow,
+    WebviewWindowBuilder, WindowEvent, Wry,
+};
+use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
+
+const MAIN: &str = "main";
+const PANEL_SIZE: (f64, f64) = (820.0, 520.0);
+const EVENT_HISTORY_CHANGED: &str = "history-changed";
+const EVENT_PANEL_SHOWN: &str = "panel-shown";
+const EVENT_BUFFER_CHANGED: &str = "buffer-changed";
+const EVENT_REVOLVER_CHANGED: &str = "revolver-changed";
+const KV_BUFFER: &str = "buffer";
+const KV_BUFFER_ENABLED: &str = "buffer_enabled";
+
+struct Hotkeys {
+    main: Option<Shortcut>,
+    revolver_next: Option<Shortcut>,
+    revolver_prev: Option<Shortcut>,
+}
+
+struct AppState {
+    store: Mutex<Store>,
+    images_dir: PathBuf,
+    config: Mutex<Config>,
+    /// Config including `config_override_command` output; resolved on first AI use.
+    resolved_config: Mutex<Option<Config>>,
+    /// Held while writing to the pasteboard so the watcher never sees our own
+    /// write before `own_change` is updated.
+    clip_lock: Mutex<()>,
+    /// Change count produced by our own write; the watcher does not record it.
+    own_change: AtomicIsize,
+    buffer: Mutex<String>,
+    buffer_enabled: AtomicBool,
+    revolver: Mutex<Revolver>,
+    hotkeys: Mutex<Hotkeys>,
+    panel: AtomicBool,
+    has_key: AtomicBool,
+    /// App that was frontmost when the panel opened; ⌘V is sent only if it still is.
+    paste_target_pid: AtomicI32,
+}
+
+struct TrayItems {
+    buffer: CheckMenuItem<Wry>,
+    revolver_stop: MenuItem<Wry>,
+}
+
+type CmdResult<T> = Result<T, String>;
+
+fn err<E: std::fmt::Display>(e: E) -> String {
+    e.to_string()
+}
+
+// ---------------------------------------------------------------- pasteboard
+
+fn write_clipboard(state: &AppState, content: &Content) -> CmdResult<isize> {
+    let _guard = state.clip_lock.lock().unwrap();
+    let count = pasteboard::write(content)?;
+    state.own_change.store(count, Ordering::SeqCst);
+    Ok(count)
+}
+
+fn item_content(item: &Item) -> CmdResult<Content> {
+    match item.kind.as_str() {
+        "image" => {
+            let path = item.image_path.as_deref().ok_or("image path missing")?;
+            let bytes = std::fs::read(path).map_err(err)?;
+            Ok(Content::Png {
+                bytes,
+                width: item.width.unwrap_or(0),
+                height: item.height.unwrap_or(0),
+            })
+        }
+        _ => Ok(Content::Text(item.text.clone().unwrap_or_default())),
+    }
+}
+
+fn record(app: &AppHandle, content: Content) {
+    let state = app.state::<AppState>();
+    let source = pasteboard::frontmost_app_name();
+    let added = {
+        let store = state.store.lock().unwrap();
+        let result = match &content {
+            Content::Text(text) => store.add(NewContent::Text(text), source.as_deref()),
+            Content::Png {
+                bytes,
+                width,
+                height,
+            } => {
+                let hash = store::sha256_hex(bytes);
+                let path = state.images_dir.join(format!("{hash}.png"));
+                if !path.exists() {
+                    if let Err(e) = std::fs::write(&path, bytes) {
+                        eprintln!("stashling: cannot save image: {e}");
+                        return;
+                    }
+                }
+                let path = path.to_string_lossy().into_owned();
+                store.add(
+                    NewContent::Image {
+                        path: &path,
+                        hash: &hash,
+                        width: *width,
+                        height: *height,
+                    },
+                    source.as_deref(),
+                )
+            }
+        };
+        let max = state.config.lock().unwrap().max_items.max(1);
+        if let Ok(removed) = store.prune(max) {
+            remove_unused_images(&store, removed);
+        }
+        result
+    };
+    if let Err(e) = added {
+        eprintln!("stashling: cannot record: {e}");
+        return;
+    }
+    if let Content::Text(text) = &content {
+        if state.buffer_enabled.load(Ordering::SeqCst) {
+            append_buffer(app, text);
+        }
+    }
+    let _ = app.emit(EVENT_HISTORY_CHANGED, ());
+}
+
+fn remove_unused_images(store: &Store, paths: Vec<String>) {
+    for p in paths {
+        if !store.image_path_in_use(&p).unwrap_or(true) {
+            let _ = std::fs::remove_file(&p);
+        }
+    }
+}
+
+fn start_watcher(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut last = pasteboard::change_count();
+        loop {
+            std::thread::sleep(Duration::from_millis(350));
+            let state = app.state::<AppState>();
+            let count = {
+                let _guard = state.clip_lock.lock().unwrap();
+                let count = pasteboard::change_count();
+                if count == last {
+                    continue;
+                }
+                last = count;
+                if count == state.own_change.load(Ordering::SeqCst) {
+                    continue;
+                }
+                count
+            };
+            if let Some(content) = pasteboard::read(count) {
+                record(&app, content);
+            }
+        }
+    });
+}
+
+// ---------------------------------------------------------------- copy buffer
+
+fn append_buffer(app: &AppHandle, text: &str) {
+    let state = app.state::<AppState>();
+    {
+        // Persist under the buffer lock so a concurrent save cannot be overtaken
+        // by an older snapshot.
+        let mut buf = state.buffer.lock().unwrap();
+        if !buf.is_empty() && !buf.ends_with('\n') {
+            buf.push('\n');
+        }
+        buf.push_str(text);
+        if let Err(e) = state.store.lock().unwrap().kv_set(KV_BUFFER, &buf) {
+            eprintln!("stashling: cannot save copy buffer: {e}");
+        }
+    }
+    let _ = app.emit(EVENT_BUFFER_CHANGED, ());
+}
+
+fn set_buffer_enabled(app: &AppHandle, on: bool) {
+    let state = app.state::<AppState>();
+    state.buffer_enabled.store(on, Ordering::SeqCst);
+    let _ = state
+        .store
+        .lock()
+        .unwrap()
+        .kv_set(KV_BUFFER_ENABLED, if on { "1" } else { "0" });
+    if let Some(items) = app.try_state::<TrayItems>() {
+        let _ = items.buffer.set_checked(on);
+    }
+    let _ = app.emit(EVENT_BUFFER_CHANGED, ());
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct BufferState {
+    text: String,
+    enabled: bool,
+}
+
+#[tauri::command]
+fn buffer_get(state: State<'_, AppState>) -> BufferState {
+    BufferState {
+        text: state.buffer.lock().unwrap().clone(),
+        enabled: state.buffer_enabled.load(Ordering::SeqCst),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+enum BufferSave {
+    /// Saved; `text` is what was stored (edits plus copies that arrived meanwhile).
+    Saved { text: String },
+    /// The buffer was rewritten elsewhere since `base`; nothing was stored.
+    Conflict { current: String },
+}
+
+/// Saves `text`, an edit of `base`. Copies appended since `base` are kept at the
+/// end. The check and the write happen under the buffer lock so a copy that
+/// arrives in between cannot be lost. `force` overwrites whatever is there.
+#[tauri::command]
+fn buffer_save(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    base: String,
+    text: String,
+    force: bool,
+) -> CmdResult<BufferSave> {
+    let result = {
+        let mut buf = state.buffer.lock().unwrap();
+        let merged = if force {
+            Some(text)
+        } else {
+            text_tools::merge_appended(&base, &text, &buf)
+        };
+        match merged {
+            Some(merged) => {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .kv_set(KV_BUFFER, &merged)
+                    .map_err(err)?;
+                *buf = merged.clone();
+                BufferSave::Saved { text: merged }
+            }
+            None => BufferSave::Conflict {
+                current: buf.clone(),
+            },
+        }
+    };
+    let _ = app.emit(EVENT_BUFFER_CHANGED, ());
+    Ok(result)
+}
+
+#[tauri::command]
+fn buffer_set_enabled(app: AppHandle, enabled: bool) {
+    set_buffer_enabled(&app, enabled);
+}
+
+/// Asks for the destination here rather than taking a path from the WebView,
+/// so the page cannot write anywhere the user did not pick.
+#[tauri::command]
+async fn buffer_export(app: AppHandle, default_name: String) -> CmdResult<Option<String>> {
+    use tauri_plugin_dialog::DialogExt;
+    let picked = app
+        .dialog()
+        .file()
+        .set_file_name(default_name)
+        .blocking_save_file();
+    let Some(path) = picked.and_then(|p| p.into_path().ok()) else {
+        return Ok(None);
+    };
+    let text = app.state::<AppState>().buffer.lock().unwrap().clone();
+    std::fs::write(&path, text).map_err(err)?;
+    Ok(Some(path.to_string_lossy().into_owned()))
+}
+
+#[tauri::command]
+fn buffer_copy(state: State<'_, AppState>) -> CmdResult<()> {
+    let text = state.buffer.lock().unwrap().clone();
+    write_clipboard(&state, &Content::Text(text)).map(|_| ())
+}
+
+// ---------------------------------------------------------------- history commands
+
+#[tauri::command]
+fn list_items(
+    state: State<'_, AppState>,
+    query: String,
+    offset: i64,
+    limit: i64,
+) -> CmdResult<Vec<Item>> {
+    state
+        .store
+        .lock()
+        .unwrap()
+        .list(&query, limit, offset)
+        .map_err(err)
+}
+
+#[tauri::command]
+fn get_item(state: State<'_, AppState>, id: i64) -> CmdResult<Option<Item>> {
+    state.store.lock().unwrap().get(id).map_err(err)
+}
+
+fn load_item(state: &AppState, id: i64) -> CmdResult<Item> {
+    state
+        .store
+        .lock()
+        .unwrap()
+        .get(id)
+        .map_err(err)?
+        .ok_or_else(|| "The item no longer exists".to_string())
+}
+
+fn load_text(state: &AppState, id: i64) -> CmdResult<String> {
+    load_item(state, id)?
+        .text
+        .ok_or_else(|| "This action works on text items only".to_string())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PasteOutcome {
+    pasted: bool,
+    notice: Option<String>,
+}
+
+/// Puts the item on the pasteboard and, for `paste`, types ⌘V into the app
+/// that was frontmost before the panel appeared.
+#[tauri::command]
+fn paste_item(app: AppHandle, state: State<'_, AppState>, id: i64, paste: bool) -> CmdResult<PasteOutcome> {
+    let item = load_item(&state, id)?;
+    let count = write_clipboard(&state, &item_content(&item)?)?;
+    let _ = state.store.lock().unwrap().move_item(id, None);
+    let _ = app.emit(EVENT_HISTORY_CHANGED, ());
+    if paste && !pasteboard::accessibility_trusted(false) {
+        // Keep the panel open so the explanation can be read.
+        pasteboard::accessibility_trusted(true);
+        return Ok(PasteOutcome {
+            pasted: false,
+            notice: Some(
+                "Copied. Allow Stashling in System Settings > Privacy & Security > Accessibility to paste automatically.".into(),
+            ),
+        });
+    }
+    hide_panel(&app);
+    if !paste {
+        return Ok(PasteOutcome {
+            pasted: false,
+            notice: None,
+        });
+    }
+    let target = state.paste_target_pid.load(Ordering::SeqCst);
+    std::thread::spawn(move || {
+        // Give the window server time to return key focus to the previous app.
+        std::thread::sleep(Duration::from_millis(120));
+        // A ⌘V into a different app, or of different content, could leak the item.
+        if pasteboard::frontmost_pid() != target || pasteboard::change_count() != count {
+            eprintln!("stashling: paste skipped: target app or clipboard changed");
+            return;
+        }
+        if let Err(e) = pasteboard::send_cmd_v() {
+            eprintln!("stashling: paste failed: {e}");
+        }
+    });
+    Ok(PasteOutcome {
+        pasted: true,
+        notice: None,
+    })
+}
+
+#[tauri::command]
+fn delete_item(app: AppHandle, state: State<'_, AppState>, id: i64) -> CmdResult<()> {
+    let store = state.store.lock().unwrap();
+    if let Some(path) = store.delete(id).map_err(err)? {
+        remove_unused_images(&store, vec![path]);
+    }
+    drop(store);
+    let _ = app.emit(EVENT_HISTORY_CHANGED, ());
+    Ok(())
+}
+
+#[tauri::command]
+fn update_item_text(app: AppHandle, state: State<'_, AppState>, id: i64, text: String) -> CmdResult<()> {
+    state
+        .store
+        .lock()
+        .unwrap()
+        .update_text(id, &text)
+        .map_err(err)?
+        .ok_or("This item was deleted from the history. Copy the text to keep it.")?;
+    let _ = app.emit(EVENT_HISTORY_CHANGED, ());
+    Ok(())
+}
+
+#[tauri::command]
+fn move_item(app: AppHandle, state: State<'_, AppState>, id: i64, above_id: Option<i64>) -> CmdResult<()> {
+    state
+        .store
+        .lock()
+        .unwrap()
+        .move_item(id, above_id)
+        .map_err(err)?;
+    let _ = app.emit(EVENT_HISTORY_CHANGED, ());
+    Ok(())
+}
+
+fn add_texts(app: &AppHandle, state: &AppState, texts: &[String]) -> CmdResult<Vec<Item>> {
+    let items = state
+        .store
+        .lock()
+        .unwrap()
+        .add_many_at_top(texts)
+        .map_err(err)?;
+    let _ = app.emit(EVENT_HISTORY_CHANGED, ());
+    Ok(items)
+}
+
+#[tauri::command]
+fn add_text(app: AppHandle, state: State<'_, AppState>, text: String) -> CmdResult<Item> {
+    add_texts(&app, &state, &[text])?
+        .pop()
+        .ok_or_else(|| "nothing added".into())
+}
+
+#[tauri::command]
+fn split_item(app: AppHandle, state: State<'_, AppState>, id: i64, mode: String) -> CmdResult<usize> {
+    let text = load_text(&state, id)?;
+    let parts = match mode.as_str() {
+        "paragraphs" => text_tools::split_paragraphs(&text),
+        _ => text_tools::split_lines(&text),
+    };
+    if parts.len() < 2 {
+        return Err("Nothing to split".into());
+    }
+    Ok(add_texts(&app, &state, &parts)?.len())
+}
+
+/// Config with `config_override_command` applied, cached after the first load.
+fn resolved_config(state: &AppState) -> CmdResult<Config> {
+    if let Some(c) = state.resolved_config.lock().unwrap().clone() {
+        return Ok(c);
+    }
+    let c = config::load_with_override(&config::config_path())?;
+    *state.resolved_config.lock().unwrap() = Some(c.clone());
+    Ok(c)
+}
+
+/// Joins wrapped lines locally; with `ai`, the result is also cleaned by the LLM.
+#[tauri::command]
+async fn join_item(app: AppHandle, id: i64, ai: bool) -> CmdResult<Item> {
+    let state = app.state::<AppState>();
+    let text = text_tools::reflow(&load_text(&state, id)?);
+    let text = if ai {
+        let cfg = tauri::async_runtime::spawn_blocking({
+            let app = app.clone();
+            move || resolved_config(&app.state::<AppState>())
+        })
+        .await
+        .map_err(err)??;
+        ai::complete(&cfg.ai, ai::JOIN_SYSTEM_PROMPT, &text).await?
+    } else {
+        text
+    };
+    add_texts(&app, &state, &[text])?
+        .pop()
+        .ok_or_else(|| "nothing added".into())
+}
+
+#[tauri::command]
+async fn translate_item(app: AppHandle, id: i64) -> CmdResult<Item> {
+    let state = app.state::<AppState>();
+    let text = load_text(&state, id)?;
+    let cfg = tauri::async_runtime::spawn_blocking({
+        let app = app.clone();
+        move || resolved_config(&app.state::<AppState>())
+    })
+    .await
+    .map_err(err)??;
+    let target = match cfg.ai.translate_to.as_deref() {
+        Some(t) if !t.is_empty() && t != "auto" => t.to_string(),
+        _ if text_tools::looks_japanese(&text) => "English".into(),
+        _ => "Japanese".into(),
+    };
+    let out = ai::complete(&cfg.ai, &ai::translate_system_prompt(&target), &text).await?;
+    add_texts(&app, &state, &[out])?
+        .pop()
+        .ok_or_else(|| "nothing added".into())
+}
+
+#[tauri::command]
+fn chat_item(app: AppHandle, state: State<'_, AppState>, id: i64) -> CmdResult<()> {
+    let text = load_text(&state, id)?;
+    let path = state.config.lock().unwrap().beckwell_path.clone();
+    std::process::Command::new(&path)
+        .arg("-p")
+        .arg(text)
+        .spawn()
+        .map_err(|e| format!("Cannot start Beckwell ({path}): {e}"))?;
+    hide_panel(&app);
+    Ok(())
+}
+
+#[tauri::command]
+fn list_commands(state: State<'_, AppState>) -> Vec<UserCommand> {
+    state.config.lock().unwrap().commands.clone()
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct CommandOutput {
+    stdout: String,
+    stderr: String,
+    code: Option<i32>,
+}
+
+fn command_script(command: &str) -> String {
+    if command.contains("$1") {
+        command.to_string()
+    } else {
+        format!("{command} \"$1\"")
+    }
+}
+
+#[tauri::command]
+async fn run_command(app: AppHandle, id: i64, index: usize, name: String) -> CmdResult<CommandOutput> {
+    let state = app.state::<AppState>();
+    let text = load_text(&state, id)?;
+    let cmd = state
+        .config
+        .lock()
+        .unwrap()
+        .commands
+        .get(index)
+        .filter(|c| c.name == name)
+        .cloned()
+        .ok_or("The command list changed. Reopen the panel and try again.")?;
+    let child = tokio::process::Command::new("/bin/zsh")
+        .arg("-lc")
+        .arg(command_script(&cmd.command))
+        .arg("stashling")
+        .arg(text)
+        .stdin(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .output();
+    let out = tokio::time::timeout(Duration::from_secs(60), child)
+        .await
+        .map_err(|_| "The command timed out after 60 s".to_string())?
+        .map_err(err)?;
+    Ok(CommandOutput {
+        stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
+        stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        code: out.status.code(),
+    })
+}
+
+// ---------------------------------------------------------------- revolver
+
+fn revolver_title(r: &Revolver) -> Option<String> {
+    r.position().map(|(i, n)| match i {
+        Some(i) => format!("↻ {}/{}", i + 1, n),
+        None => format!("↻ –/{n}"),
+    })
+}
+
+fn refresh_revolver_ui(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let title = revolver_title(&state.revolver.lock().unwrap());
+    if let Some(tray) = app.tray_by_id("main") {
+        let _ = tray.set_title(title.as_deref());
+    }
+    if let Some(items) = app.try_state::<TrayItems>() {
+        let _ = items.revolver_stop.set_enabled(title.is_some());
+    }
+    let _ = app.emit(EVENT_REVOLVER_CHANGED, title);
+}
+
+#[tauri::command]
+fn start_revolver(app: AppHandle, state: State<'_, AppState>, id: i64) -> CmdResult<usize> {
+    let lines = text_tools::split_lines(&load_text(&state, id)?);
+    if lines.is_empty() {
+        return Err("No lines to revolve".into());
+    }
+    let n = lines.len();
+    {
+        let cfg = state.config.lock().unwrap().clone();
+        let mut hk = state.hotkeys.lock().unwrap();
+        if hk.revolver_next.is_none() {
+            let parse = |spec: &str| -> CmdResult<Shortcut> {
+                spec.parse().map_err(|e| format!("{spec}: {e}"))
+            };
+            let next = parse(&cfg.revolver_next_hotkey)?;
+            let prev = parse(&cfg.revolver_prev_hotkey)?;
+            let gs = app.global_shortcut();
+            gs.register(next)
+                .map_err(|e| format!("{}: {e}", cfg.revolver_next_hotkey))?;
+            if let Err(e) = gs.register(prev) {
+                let _ = gs.unregister(next);
+                return Err(format!("{}: {e}", cfg.revolver_prev_hotkey));
+            }
+            hk.revolver_next = Some(next);
+            hk.revolver_prev = Some(prev);
+        }
+    }
+    state.revolver.lock().unwrap().start(lines);
+    hide_panel(&app);
+    refresh_revolver_ui(&app);
+    Ok(n)
+}
+
+fn stop_revolver_inner(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    state.revolver.lock().unwrap().stop();
+    let mut hk = state.hotkeys.lock().unwrap();
+    let Hotkeys { revolver_next, revolver_prev, .. } = &mut *hk;
+    for slot in [revolver_next, revolver_prev] {
+        if let Some(sc) = slot.take() {
+            let _ = app.global_shortcut().unregister(sc);
+        }
+    }
+    drop(hk);
+    refresh_revolver_ui(app);
+}
+
+#[tauri::command]
+fn stop_revolver(app: AppHandle) {
+    stop_revolver_inner(&app);
+}
+
+#[tauri::command]
+fn revolver_status(state: State<'_, AppState>) -> Option<String> {
+    revolver_title(&state.revolver.lock().unwrap())
+}
+
+fn revolver_step(app: &AppHandle, forward: bool) {
+    let state = app.state::<AppState>();
+    let line = {
+        let mut r = state.revolver.lock().unwrap();
+        if forward {
+            r.next()
+        } else {
+            r.prev()
+        }
+    };
+    if let Some(line) = line {
+        if let Err(e) = write_clipboard(&state, &Content::Text(line)) {
+            notify_error(app, e);
+        }
+        refresh_revolver_ui(app);
+    }
+}
+
+// ---------------------------------------------------------------- windows
+
+fn position_panel(app: &AppHandle, window: &WebviewWindow) {
+    let Ok(cursor) = app.cursor_position() else {
+        return;
+    };
+    let Ok(monitors) = window.available_monitors() else {
+        return;
+    };
+    // macOS reports the cursor in points × the primary monitor's scale and each
+    // monitor in points × its own scale; convert both to points.
+    let primary_scale = window
+        .primary_monitor()
+        .ok()
+        .flatten()
+        .map(|m| m.scale_factor())
+        .unwrap_or(1.0);
+    let (cx, cy) = (cursor.x / primary_scale, cursor.y / primary_scale);
+    let rects: Vec<(f64, f64, f64, f64)> = monitors
+        .iter()
+        .map(|m| {
+            let s = m.scale_factor();
+            let p = m.position();
+            let z = m.size();
+            (
+                p.x as f64 / s,
+                p.y as f64 / s,
+                z.width as f64 / s,
+                z.height as f64 / s,
+            )
+        })
+        .collect();
+    let target = rects
+        .iter()
+        .find(|(x, y, w, h)| cx >= *x && cx < x + w && cy >= *y && cy < y + h)
+        .or(rects.first());
+    if let Some((x, y, w, h)) = target {
+        let px = x + (w - PANEL_SIZE.0) / 2.0;
+        let py = y + ((h - PANEL_SIZE.1) * 0.22).max(24.0);
+        let _ = window.set_position(LogicalPosition::new(px, py));
+    }
+}
+
+fn show_panel_on_main(app: &AppHandle) {
+    let Some(window) = app.get_webview_window(MAIN) else {
+        return;
+    };
+    position_panel(app, &window);
+    let state = app.state::<AppState>();
+    // The panel does not activate Stashling, so this is still the user's app.
+    state
+        .paste_target_pid
+        .store(pasteboard::frontmost_pid(), Ordering::SeqCst);
+    #[cfg(target_os = "macos")]
+    if state.panel.load(Ordering::SeqCst) {
+        if let Ok(ns_window) = window.ns_window() {
+            // SAFETY: converted at startup; this runs on the main thread.
+            unsafe { panel::show(ns_window) };
+        }
+    } else {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    let _ = window.emit(EVENT_PANEL_SHOWN, ());
+}
+
+fn show_panel(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || show_panel_on_main(&handle));
+}
+
+fn hide_panel(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let Some(window) = handle.get_webview_window(MAIN) else {
+            return;
+        };
+        handle
+            .state::<AppState>()
+            .has_key
+            .store(false, Ordering::SeqCst);
+        let _ = window.hide();
+        // Without the panel conversion Stashling itself is frontmost; give
+        // focus back so ⌘V reaches the previous app.
+        #[cfg(target_os = "macos")]
+        if !handle.state::<AppState>().panel.load(Ordering::SeqCst) && !aux_windows_open(&handle) {
+            let _ = handle.hide();
+        }
+    });
+}
+
+fn toggle_panel(app: &AppHandle) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        let visible = handle
+            .get_webview_window(MAIN)
+            .is_some_and(|w| w.is_visible().unwrap_or(false));
+        if visible {
+            hide_panel(&handle);
+        } else {
+            show_panel_on_main(&handle);
+        }
+    });
+}
+
+#[tauri::command]
+fn close_panel(app: AppHandle) {
+    hide_panel(&app);
+}
+
+fn aux_windows_open(app: &AppHandle) -> bool {
+    app.webview_windows().keys().any(|l| l != MAIN)
+}
+
+/// Opens (or focuses) a normal window. The app becomes a regular app while one
+/// is open so it can take focus and show the Edit menu for ⌘C/⌘V.
+fn open_aux_window(app: &AppHandle, label: String, route: String, title: String, size: (f64, f64)) {
+    let handle = app.clone();
+    let _ = app.run_on_main_thread(move || {
+        hide_panel(&handle);
+        #[cfg(target_os = "macos")]
+        let _ = handle.set_activation_policy(tauri::ActivationPolicy::Regular);
+        if let Some(w) = handle.get_webview_window(&label) {
+            let _ = w.show();
+            let _ = w.set_focus();
+            return;
+        }
+        let built = WebviewWindowBuilder::new(
+            &handle,
+            &label,
+            WebviewUrl::App(format!("index.html#{route}").into()),
+        )
+        .title(title)
+        .inner_size(size.0, size.1)
+        .min_inner_size(420.0, 300.0)
+        .theme(Some(tauri::Theme::Dark))
+        .background_color(tauri::window::Color(24, 24, 27, 255))
+        .center()
+        .build();
+        match built {
+            Ok(w) => {
+                let _ = w.set_focus();
+            }
+            Err(e) => eprintln!("stashling: cannot open window: {e}"),
+        }
+    });
+}
+
+#[tauri::command]
+fn open_editor(app: AppHandle, id: i64) {
+    open_aux_window(
+        &app,
+        format!("editor-{id}"),
+        format!("/edit/{id}"),
+        "Stashling – Edit".into(),
+        (720.0, 520.0),
+    );
+}
+
+#[tauri::command]
+fn open_buffer(app: AppHandle) {
+    open_aux_window(
+        &app,
+        "buffer".into(),
+        "/buffer".into(),
+        "Stashling – Copy Buffer".into(),
+        (720.0, 520.0),
+    );
+}
+
+// ---------------------------------------------------------------- config / tray
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct AppInfo {
+    hotkey: String,
+    accessibility: bool,
+    version: String,
+}
+
+#[tauri::command]
+fn app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
+    AppInfo {
+        hotkey: state.config.lock().unwrap().hotkey.clone(),
+        accessibility: pasteboard::accessibility_trusted(false),
+        version: app.package_info().version.to_string(),
+    }
+}
+
+fn register_main_hotkey(app: &AppHandle) -> CmdResult<()> {
+    let state = app.state::<AppState>();
+    let spec = state.config.lock().unwrap().hotkey.clone();
+    let sc: Shortcut = spec.parse().map_err(|e| format!("hotkey {spec}: {e}"))?;
+    let mut hk = state.hotkeys.lock().unwrap();
+    if hk.main == Some(sc) {
+        return Ok(());
+    }
+    // Register first so a conflicting new key keeps the old one working.
+    app.global_shortcut()
+        .register(sc)
+        .map_err(|e| format!("hotkey {spec}: {e}"))?;
+    if let Some(old) = hk.main.replace(sc) {
+        let _ = app.global_shortcut().unregister(old);
+    }
+    Ok(())
+}
+
+fn reload_config(app: &AppHandle) -> CmdResult<()> {
+    let state = app.state::<AppState>();
+    let cfg = config::load(&config::config_path())?;
+    *state.config.lock().unwrap() = cfg;
+    *state.resolved_config.lock().unwrap() = None;
+    register_main_hotkey(app)
+}
+
+fn notify_error(app: &AppHandle, message: String) {
+    eprintln!("stashling: {message}");
+    let _ = app.emit("notice", message);
+}
+
+fn on_shortcut(app: &AppHandle, shortcut: Shortcut) {
+    let state = app.state::<AppState>();
+    let (is_main, is_next, is_prev) = {
+        let hk = state.hotkeys.lock().unwrap();
+        (
+            hk.main == Some(shortcut),
+            hk.revolver_next == Some(shortcut),
+            hk.revolver_prev == Some(shortcut),
+        )
+    };
+    if is_main {
+        toggle_panel(app);
+    } else if is_next {
+        revolver_step(app, true);
+    } else if is_prev {
+        revolver_step(app, false);
+    }
+}
+
+fn build_tray(app: &AppHandle) -> tauri::Result<()> {
+    let state = app.state::<AppState>();
+    let show = MenuItem::with_id(app, "show", "Show History", true, None::<&str>)?;
+    let buffer = CheckMenuItem::with_id(
+        app,
+        "buffer_toggle",
+        "Save Copies to Copy Buffer",
+        true,
+        state.buffer_enabled.load(Ordering::SeqCst),
+        None::<&str>,
+    )?;
+    let buffer_open = MenuItem::with_id(app, "buffer_open", "Open Copy Buffer…", true, None::<&str>)?;
+    let revolver_stop = MenuItem::with_id(app, "revolver_stop", "Stop Revolver", false, None::<&str>)?;
+    let config_open = MenuItem::with_id(app, "config_open", "Edit Config…", true, None::<&str>)?;
+    let config_reload = MenuItem::with_id(app, "config_reload", "Reload Config", true, None::<&str>)?;
+    let accessibility = MenuItem::with_id(
+        app,
+        "accessibility",
+        "Accessibility Permission…",
+        true,
+        None::<&str>,
+    )?;
+    let quit = MenuItem::with_id(app, "quit", "Quit Stashling", true, None::<&str>)?;
+    let sep = || PredefinedMenuItem::separator(app);
+    let menu = Menu::with_items(
+        app,
+        &[
+            &show,
+            &sep()?,
+            &buffer,
+            &buffer_open,
+            &revolver_stop,
+            &sep()?,
+            &config_open,
+            &config_reload,
+            &accessibility,
+            &sep()?,
+            &quit,
+        ],
+    )?;
+    app.manage(TrayItems {
+        buffer: buffer.clone(),
+        revolver_stop: revolver_stop.clone(),
+    });
+    TrayIconBuilder::with_id("main")
+        .tooltip("Stashling")
+        .icon(tauri::include_image!("icons/tray-template.png"))
+        .icon_as_template(true)
+        .menu(&menu)
+        .on_menu_event(|app, event| match event.id().as_ref() {
+            "show" => show_panel(app),
+            "buffer_toggle" => {
+                let on = !app.state::<AppState>().buffer_enabled.load(Ordering::SeqCst);
+                set_buffer_enabled(app, on);
+            }
+            "buffer_open" => open_buffer(app.clone()),
+            "revolver_stop" => stop_revolver_inner(app),
+            "config_open" => {
+                let _ = std::process::Command::new("open")
+                    .arg("-t")
+                    .arg(config::config_path())
+                    .spawn();
+            }
+            "config_reload" => {
+                if let Err(e) = reload_config(app) {
+                    notify_error(app, e);
+                }
+            }
+            "accessibility" => {
+                if !pasteboard::accessibility_trusted(true) {
+                    let _ = std::process::Command::new("open")
+                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
+                        .spawn();
+                }
+            }
+            "quit" => app.exit(0),
+            _ => {}
+        })
+        .build(app)?;
+    Ok(())
+}
+
+fn main() {
+    tauri::Builder::default()
+        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+            show_panel(app)
+        }))
+        .plugin(
+            tauri_plugin_global_shortcut::Builder::new()
+                .with_handler(|app, shortcut, event| {
+                    if event.state() == ShortcutState::Pressed {
+                        // Handlers may (un)register shortcuts and touch windows;
+                        // keep that off the plugin's event callback.
+                        let app = app.clone();
+                        let shortcut = *shortcut;
+                        std::thread::spawn(move || on_shortcut(&app, shortcut));
+                    }
+                })
+                .build(),
+        )
+        .plugin(tauri_plugin_dialog::init())
+        .invoke_handler(tauri::generate_handler![
+            list_items,
+            get_item,
+            paste_item,
+            delete_item,
+            update_item_text,
+            move_item,
+            add_text,
+            split_item,
+            join_item,
+            translate_item,
+            chat_item,
+            list_commands,
+            run_command,
+            start_revolver,
+            stop_revolver,
+            revolver_status,
+            open_editor,
+            open_buffer,
+            close_panel,
+            buffer_get,
+            buffer_save,
+            buffer_set_enabled,
+            buffer_export,
+            buffer_copy,
+            app_info,
+        ])
+        .setup(|app| {
+            let data_dir = app.path().app_data_dir()?;
+            let images_dir = data_dir.join("images");
+            std::fs::create_dir_all(&images_dir)?;
+            let store = Store::open(&data_dir.join("history.sqlite3"))
+                .map_err(|e| format!("cannot open history database: {e}"))?;
+            let buffer = store.kv_get(KV_BUFFER).ok().flatten().unwrap_or_default();
+            let buffer_enabled = store.kv_get(KV_BUFFER_ENABLED).ok().flatten().as_deref() == Some("1");
+            let cfg_path = config::config_path();
+            if let Err(e) = config::ensure_file(&cfg_path) {
+                eprintln!("stashling: cannot create {}: {e}", cfg_path.display());
+            }
+            let (cfg, cfg_error) = match config::load(&cfg_path) {
+                Ok(c) => (c, None),
+                Err(e) => (Config::default(), Some(e)),
+            };
+            app.manage(AppState {
+                store: Mutex::new(store),
+                images_dir,
+                config: Mutex::new(cfg),
+                resolved_config: Mutex::new(None),
+                clip_lock: Mutex::new(()),
+                own_change: AtomicIsize::new(-1),
+                buffer: Mutex::new(buffer),
+                buffer_enabled: AtomicBool::new(buffer_enabled),
+                revolver: Mutex::new(Revolver::default()),
+                hotkeys: Mutex::new(Hotkeys {
+                    main: None,
+                    revolver_next: None,
+                    revolver_prev: None,
+                }),
+                panel: AtomicBool::new(false),
+                has_key: AtomicBool::new(false),
+                paste_target_pid: AtomicI32::new(-1),
+            });
+
+            #[cfg(target_os = "macos")]
+            {
+                app.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                let window = app.get_webview_window(MAIN).expect("main window is configured");
+                // SAFETY: setup runs on the main thread and the window is alive.
+                let converted = unsafe { panel::convert(window.ns_window()?) };
+                app.state::<AppState>().panel.store(converted, Ordering::SeqCst);
+            }
+            build_tray(app.handle())?;
+            if let Some(e) = cfg_error {
+                notify_error(app.handle(), e);
+            }
+            if let Err(e) = register_main_hotkey(app.handle()) {
+                notify_error(app.handle(), e);
+                show_panel(app.handle());
+            }
+            start_watcher(app.handle().clone());
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if window.label() != MAIN {
+                if let WindowEvent::Destroyed = event {
+                    let app = window.app_handle().clone();
+                    let handle = app.clone();
+                    let _ = app.run_on_main_thread(move || {
+                        if !aux_windows_open(&handle) {
+                            #[cfg(target_os = "macos")]
+                            let _ = handle.set_activation_policy(tauri::ActivationPolicy::Accessory);
+                        }
+                    });
+                }
+                return;
+            }
+            match event {
+                WindowEvent::Focused(true) => {
+                    window.state::<AppState>().has_key.store(true, Ordering::SeqCst);
+                }
+                WindowEvent::Focused(false) => {
+                    // macOS delivers focus events late; trust the current state.
+                    let had_key = window.state::<AppState>().has_key.load(Ordering::SeqCst);
+                    if had_key && !window.is_focused().unwrap_or(false) {
+                        hide_panel(window.app_handle());
+                    }
+                }
+                WindowEvent::CloseRequested { api, .. } => {
+                    api.prevent_close();
+                    hide_panel(window.app_handle());
+                }
+                _ => {}
+            }
+        })
+        .run(tauri::generate_context!())
+        .expect("Stashling starts");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn command_script_appends_quoted_argument_when_missing() {
+        assert_eq!(command_script("wc -l"), "wc -l \"$1\"");
+    }
+
+    #[test]
+    fn command_script_keeps_explicit_placeholder() {
+        assert_eq!(
+            command_script("printf %s \"$1\" | pbcopy"),
+            "printf %s \"$1\" | pbcopy"
+        );
+    }
+}

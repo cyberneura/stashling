@@ -1,0 +1,271 @@
+//! `~/.config/stashling/config.yaml`.
+//!
+//! `config_override_command` (e.g. `op read "op://..."`) prints YAML that is merged
+//! over the file. It is run lazily, only when an AI feature first needs a key, so
+//! that starting the app never triggers a 1Password prompt.
+
+use serde::{Deserialize, Serialize};
+use serde_yaml::{Mapping, Value};
+use std::path::{Path, PathBuf};
+use std::io::Read;
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+pub const DEFAULT_CONFIG: &str = r#"# Stashling configuration. Reload from the menu bar after editing.
+
+# Global hotkey that shows the history.
+hotkey: Alt+Command+V
+
+# Hotkeys used only while the revolver is running.
+revolver_next_hotkey: Command+B
+revolver_prev_hotkey: Command+Shift+B
+
+# Oldest items beyond this count are deleted.
+max_items: 2000
+
+# Commands offered from the "Run command" action. The item text is passed as $1.
+# If the command does not contain $1, ` "$1"` is appended.
+commands:
+  - name: Word count
+    command: printf %s "$1" | wc
+  # - name: Open URL
+  #   command: open
+
+# AI features (smart join, translate) send the item to this provider.
+ai:
+  provider: openai          # openai | anthropic
+  model: gpt-6-luna         # e.g. claude-haiku-4-5 for anthropic
+  # api_key: sk-...         # or set OPENAI_API_KEY / ANTHROPIC_API_KEY,
+                            # or provide it through config_override_command
+  translate_to: auto        # auto = Japanese <-> English
+
+# Beckwell CLI used by "Chat with AI".
+beckwell_path: /usr/local/bin/beckwell
+
+# YAML printed by this command is merged over this file (run on first AI use).
+# config_override_command: op read "op://development/stashling/config-yaml"
+"#;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UserCommand {
+    pub name: String,
+    pub command: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Default)]
+#[serde(default)]
+pub struct AiConfig {
+    pub provider: Option<String>,
+    pub model: Option<String>,
+    #[serde(skip_serializing)]
+    pub api_key: Option<String>,
+    pub translate_to: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(default)]
+pub struct Config {
+    pub hotkey: String,
+    pub revolver_next_hotkey: String,
+    pub revolver_prev_hotkey: String,
+    pub max_items: i64,
+    pub commands: Vec<UserCommand>,
+    pub ai: AiConfig,
+    pub beckwell_path: String,
+    #[serde(skip_serializing)]
+    pub config_override_command: Option<String>,
+}
+
+impl Default for Config {
+    fn default() -> Self {
+        Self {
+            hotkey: "Alt+Command+V".into(),
+            revolver_next_hotkey: "Command+B".into(),
+            revolver_prev_hotkey: "Command+Shift+B".into(),
+            max_items: 2000,
+            commands: Vec::new(),
+            ai: AiConfig::default(),
+            beckwell_path: "/usr/local/bin/beckwell".into(),
+            config_override_command: None,
+        }
+    }
+}
+
+pub fn config_dir() -> PathBuf {
+    std::env::home_dir()
+        .unwrap_or_else(|| PathBuf::from("/tmp"))
+        .join(".config/stashling")
+}
+
+pub fn config_path() -> PathBuf {
+    config_dir().join("config.yaml")
+}
+
+/// Creates the file with defaults when missing.
+pub fn ensure_file(path: &Path) -> std::io::Result<()> {
+    if !path.exists() {
+        if let Some(dir) = path.parent() {
+            std::fs::create_dir_all(dir)?;
+        }
+        std::fs::write(path, DEFAULT_CONFIG)?;
+    }
+    Ok(())
+}
+
+pub fn parse(text: &str) -> Result<Config, String> {
+    if text.trim().is_empty() {
+        return Ok(Config::default());
+    }
+    serde_yaml::from_str(text).map_err(|e| format!("config.yaml: {e}"))
+}
+
+pub fn load(path: &Path) -> Result<Config, String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    parse(&text)
+}
+
+/// Deep-merges `over` into `base` (mappings merge, everything else replaces).
+pub fn merge(base: &mut Value, over: Value) {
+    match (base, over) {
+        (Value::Mapping(b), Value::Mapping(o)) => {
+            for (k, v) in o {
+                match b.get_mut(&k) {
+                    Some(existing) => merge(existing, v),
+                    None => {
+                        b.insert(k, v);
+                    }
+                }
+            }
+        }
+        (b, o) => *b = o,
+    }
+}
+
+/// Long enough for a 1Password approval prompt.
+const OVERRIDE_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// Runs `cmd` with zsh and returns stdout. stderr is not returned because
+/// secret managers may print sensitive details there.
+fn run_with_timeout(cmd: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    let mut child = Command::new("/bin/zsh")
+        .arg("-lc")
+        .arg(cmd)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| format!("config_override_command: {e}"))?;
+    let mut stdout = child.stdout.take().expect("stdout is piped");
+    // Read in a thread so a large output cannot fill the pipe and stall the child.
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let started = Instant::now();
+    let status = loop {
+        if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
+            break status;
+        }
+        if started.elapsed() > timeout {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!(
+                "config_override_command timed out after {} s",
+                timeout.as_secs()
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    };
+    let out = reader.join().unwrap_or_default();
+    if !status.success() {
+        return Err(format!(
+            "config_override_command failed (exit {})",
+            status.code().map_or("signal".into(), |c| c.to_string())
+        ));
+    }
+    Ok(out)
+}
+
+/// Loads the file and merges the override command's output.
+pub fn load_with_override(path: &Path) -> Result<Config, String> {
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    let mut doc: Value = if text.trim().is_empty() {
+        Value::Mapping(Mapping::new())
+    } else {
+        serde_yaml::from_str(&text).map_err(|e| format!("config.yaml: {e}"))?
+    };
+    let cmd = parse(&text)?.config_override_command;
+    if let Some(cmd) = cmd.filter(|c| !c.trim().is_empty()) {
+        let stdout = run_with_timeout(&cmd, OVERRIDE_TIMEOUT)?;
+        // The output usually holds secrets; never echo it (or parse errors quoting it).
+        let over: Value = serde_yaml::from_slice(&stdout)
+            .map_err(|_| "config_override_command printed invalid YAML".to_string())?;
+        merge(&mut doc, over);
+    }
+    serde_yaml::from_value(doc).map_err(|e| format!("config: {e}"))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_text_parses_with_example_command() {
+        // Act
+        let c = parse(DEFAULT_CONFIG).unwrap();
+        // Assert
+        assert_eq!(c.hotkey, "Alt+Command+V");
+        assert_eq!(c.commands.len(), 1);
+        assert_eq!(c.ai.provider.as_deref(), Some("openai"));
+        assert_eq!(c.config_override_command, None);
+    }
+
+    #[test]
+    fn missing_fields_fall_back_to_defaults() {
+        // Act
+        let c = parse("max_items: 10\n").unwrap();
+        // Assert
+        assert_eq!(c.max_items, 10);
+        assert_eq!(c.hotkey, "Alt+Command+V");
+        assert!(c.commands.is_empty());
+    }
+
+    #[test]
+    fn override_command_output_is_returned_and_failure_hides_stderr() {
+        // Act
+        let ok = run_with_timeout("printf 'a: 1'", Duration::from_secs(5));
+        let failed = run_with_timeout("echo secret-token >&2; exit 3", Duration::from_secs(5));
+        // Assert
+        assert_eq!(ok.unwrap(), b"a: 1");
+        let msg = failed.unwrap_err();
+        assert!(msg.contains("exit 3"));
+        assert!(!msg.contains("secret-token"));
+    }
+
+    #[test]
+    fn override_command_is_killed_after_timeout() {
+        // Act
+        let started = Instant::now();
+        let r = run_with_timeout("sleep 5", Duration::from_millis(300));
+        // Assert
+        assert!(r.unwrap_err().contains("timed out"));
+        assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn merge_overrides_nested_keys_and_keeps_others() {
+        // Arrange
+        let mut base: Value =
+            serde_yaml::from_str("ai:\n  provider: openai\n  model: m1\nmax_items: 5\n").unwrap();
+        let over: Value = serde_yaml::from_str("ai:\n  api_key: secret\n  model: m2\n").unwrap();
+        // Act
+        merge(&mut base, over);
+        let c: Config = serde_yaml::from_value(base).unwrap();
+        // Assert
+        assert_eq!(c.ai.provider.as_deref(), Some("openai"));
+        assert_eq!(c.ai.model.as_deref(), Some("m2"));
+        assert_eq!(c.ai.api_key.as_deref(), Some("secret"));
+        assert_eq!(c.max_items, 5);
+    }
+}
