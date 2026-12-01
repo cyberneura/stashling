@@ -176,10 +176,13 @@ impl Store {
 
     /// Inserts texts at the top keeping their order (texts[0] ends up first).
     pub fn add_many_at_top(&self, texts: &[String]) -> rusqlite::Result<Vec<Item>> {
+        // All or nothing, so a failure never leaves half of a multi-item add.
+        let tx = self.conn.unchecked_transaction()?;
         let mut out = Vec::with_capacity(texts.len());
         for t in texts.iter().rev() {
             out.push(self.add(NewContent::Text(t), None)?.0);
         }
+        tx.commit()?;
         out.reverse();
         Ok(out)
     }

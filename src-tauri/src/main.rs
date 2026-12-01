@@ -2,6 +2,9 @@
 
 mod ai;
 mod chat_agent;
+mod cli;
+mod cli_install;
+mod inbox;
 mod config;
 mod keytype;
 #[cfg(target_os = "macos")]
@@ -49,6 +52,7 @@ struct Hotkeys {
 
 struct AppState {
     store: Mutex<Store>,
+    data_dir: PathBuf,
     images_dir: PathBuf,
     config: Mutex<Config>,
     /// Config including `config_override_command` output; resolved on first AI use.
@@ -172,6 +176,26 @@ fn start_watcher(app: AppHandle) {
         loop {
             std::thread::sleep(Duration::from_millis(350));
             let state = app.state::<AppState>();
+            let pending = inbox::pending(&state.data_dir);
+            if !pending.is_empty() {
+                // Requests are handled on the main thread like clicks in the UI:
+                // starting or stopping the revolver from this thread could
+                // deadlock with the main thread over the hotkey lock.
+                let handle = app.clone();
+                let (done_tx, done_rx) = std::sync::mpsc::channel();
+                let _ = app.run_on_main_thread(move || {
+                    for path in pending {
+                        let result = inbox::read_request(&path).and_then(|r| handle_request(&handle, r));
+                        // Removed after handling, so a crash leaves it for the next start.
+                        inbox::remove(&path);
+                        if let Err(e) = result {
+                            notify_error(&handle, format!("Command line request: {e}"));
+                        }
+                    }
+                    let _ = done_tx.send(());
+                });
+                let _ = done_rx.recv_timeout(Duration::from_secs(30));
+            }
             let count = {
                 let _guard = state.clip_lock.lock().unwrap();
                 let count = pasteboard::change_count();
@@ -189,6 +213,24 @@ fn start_watcher(app: AppHandle) {
             }
         }
     });
+}
+
+/// Acts on a request from the `stashling` CLI.
+fn handle_request(app: &AppHandle, request: inbox::Request) -> CmdResult<()> {
+    let (labels, texts): (Vec<Option<String>>, Vec<String>) =
+        request.entries.into_iter().map(|e| (e.label, e.text)).unzip();
+    match request.action {
+        inbox::Action::Add => {
+            add_texts(app, &app.state::<AppState>(), &texts)?;
+        }
+        inbox::Action::Revolver => {
+            open_tools_with(app, "revolver", texts, labels, false)?;
+        }
+        inbox::Action::Palette => {
+            open_tools_with(app, "palette", texts, labels, false)?;
+        }
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------- copy buffer
@@ -480,12 +522,15 @@ fn move_item(app: AppHandle, state: State<'_, AppState>, id: i64, above_id: Opti
 }
 
 fn add_texts(app: &AppHandle, state: &AppState, texts: &[String]) -> CmdResult<Vec<Item>> {
-    let items = state
-        .store
-        .lock()
-        .unwrap()
-        .add_many_at_top(texts)
-        .map_err(err)?;
+    let items = {
+        let store = state.store.lock().unwrap();
+        let items = store.add_many_at_top(texts).map_err(err)?;
+        let max = state.config.lock().unwrap().max_items.max(1);
+        if let Ok(removed) = store.prune(max) {
+            remove_unused_images(&store, removed);
+        }
+        items
+    };
     let _ = app.emit(EVENT_HISTORY_CHANGED, ());
     Ok(items)
 }
@@ -803,6 +848,11 @@ fn start_revolver(app: &AppHandle, lines: Vec<String>) -> CmdResult<usize> {
 struct Tools {
     mode: String,
     entries: Vec<String>,
+    /// Optional caption per entry (from `stashling palette --json`).
+    labels: Vec<Option<String>>,
+    /// Bumped on every new set of entries; a click carries the one it saw, so
+    /// it never copies an entry of a list that replaced the one on screen.
+    generation: u64,
     /// Revolver position (the line last put on the clipboard).
     index: Option<usize>,
 }
@@ -813,11 +863,19 @@ const EVENT_TOOLS_CHANGED: &str = "tools-changed";
 /// Opens the Tools window on `texts` in `mode` ("revolver" or "palette").
 /// With `split`, a single multi-line text is split into lines, as clipboard-revolver
 /// and clipboard-palette did; otherwise each text is one entry.
-fn open_tools_with(app: &AppHandle, mode: &str, texts: Vec<String>, split: bool) -> CmdResult<usize> {
-    let entries = if split && texts.len() == 1 {
-        text_tools::split_lines(&texts[0])
+fn open_tools_with(
+    app: &AppHandle,
+    mode: &str,
+    texts: Vec<String>,
+    labels: Vec<Option<String>>,
+    split: bool,
+) -> CmdResult<usize> {
+    let (entries, labels) = if split && texts.len() == 1 {
+        let lines = text_tools::split_lines(&texts[0]);
+        let n = lines.len();
+        (lines, vec![None; n])
     } else {
-        texts
+        (texts, labels)
     };
     if entries.is_empty() {
         return Err("Nothing to show".into());
@@ -831,11 +889,17 @@ fn open_tools_with(app: &AppHandle, mode: &str, texts: Vec<String>, split: bool)
         "palette" => stop_revolver_inner(app),
         _ => return Err(format!("unknown mode {mode}")),
     }
-    *state.tools.lock().unwrap() = Tools {
-        mode: mode.to_string(),
-        entries,
-        index: None,
-    };
+    {
+        let mut tools = state.tools.lock().unwrap();
+        let generation = tools.generation + 1;
+        *tools = Tools {
+            mode: mode.to_string(),
+            entries,
+            labels,
+            generation,
+            index: None,
+        };
+    }
     let _ = app.emit_to(TOOLS_WINDOW, EVENT_TOOLS_CHANGED, ());
     open_aux_window(
         app,
@@ -852,7 +916,8 @@ fn open_tools(app: AppHandle, state: State<'_, AppState>, mode: String, ids: Vec
     let texts = load_texts(&state, &ids)?;
     // Only a single selected item is split into lines; with an image also selected
     // the remaining text stays one entry.
-    open_tools_with(&app, &mode, texts, ids.len() == 1)
+    let labels = vec![None; texts.len()];
+    open_tools_with(&app, &mode, texts, labels, ids.len() == 1)
 }
 
 #[tauri::command]
@@ -866,9 +931,12 @@ fn tools_state(state: State<'_, AppState>) -> Tools {
 
 /// Puts entry `index` on the clipboard: a revolver jump or a palette button.
 #[tauri::command]
-fn tools_pick(app: AppHandle, state: State<'_, AppState>, index: usize) -> CmdResult<()> {
+fn tools_pick(app: AppHandle, state: State<'_, AppState>, index: usize, generation: u64) -> CmdResult<()> {
     let (mode, entry) = {
         let tools = state.tools.lock().unwrap();
+        if tools.generation != generation {
+            return Err("The list changed. Click the entry again.".into());
+        }
         (tools.mode.clone(), tools.entries.get(index).cloned())
     };
     // A stopped revolver keeps its entries on screen; clicking one copies it like
@@ -1220,6 +1288,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let revolver_stop = MenuItem::with_id(app, "revolver_stop", "Stop Revolver", false, None::<&str>)?;
     let typing_stop = MenuItem::with_id(app, "typing_stop", "Stop Typing", false, None::<&str>)?;
     let config_open = MenuItem::with_id(app, "config_open", "Edit Config…", true, None::<&str>)?;
+    let cli_install = MenuItem::with_id(app, "cli_install", "Install Command Line Tool…", true, None::<&str>)?;
     let config_reload = MenuItem::with_id(app, "config_reload", "Reload Config", true, None::<&str>)?;
     let accessibility = MenuItem::with_id(
         app,
@@ -1241,6 +1310,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             &typing_stop,
             &sep()?,
             &config_open,
+            &cli_install,
             &config_reload,
             &accessibility,
             &sep()?,
@@ -1270,6 +1340,22 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                     .typing_cancel
                     .store(true, Ordering::SeqCst);
             }
+            "cli_install" => {
+                // The admin prompt blocks; keep it off the main thread.
+                let app = app.clone();
+                std::thread::spawn(move || {
+                    let message = match cli_install::install() {
+                        Ok(m) => m,
+                        Err(e) => format!("Could not install the command line tool: {e}"),
+                    };
+                    let _ = std::process::Command::new("/usr/bin/osascript")
+                        .arg("-e")
+                        .arg("on run argv\ndisplay dialog (item 1 of argv) buttons {\"OK\"} default button 1 with title \"Stashling\"\nend run")
+                        .arg(message)
+                        .spawn();
+                    let _ = app;
+                });
+            }
             "config_open" => {
                 let _ = std::process::Command::new("open")
                     .arg("-t")
@@ -1295,7 +1381,11 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     Ok(())
 }
 
-fn main() {
+fn main() -> std::process::ExitCode {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(code) = cli::run(&args) {
+        return code;
+    }
     tauri::Builder::default()
         .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_panel(app)
@@ -1357,6 +1447,9 @@ fn main() {
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
             app.manage(chat_agent::Agents::new(data_dir.join("chat-workspace")));
+            std::fs::create_dir_all(&data_dir)?;
+            // Lets the CLI tell whether its request will be picked up now.
+            let _ = std::fs::write(data_dir.join(cli::PID_FILE), std::process::id().to_string());
             let images_dir = data_dir.join("images");
             std::fs::create_dir_all(&images_dir)?;
             let store = Store::open(&data_dir.join("history.sqlite3"))
@@ -1373,6 +1466,7 @@ fn main() {
             };
             app.manage(AppState {
                 store: Mutex::new(store),
+                data_dir: data_dir.clone(),
                 images_dir,
                 config: Mutex::new(cfg),
                 resolved_config: Mutex::new(None),
@@ -1455,10 +1549,14 @@ fn main() {
         .expect("Stashling starts")
         .run(|app, event| {
             if let tauri::RunEvent::Exit = event {
+                if let Some(dir) = cli::data_dir() {
+                    let _ = std::fs::remove_file(dir.join(cli::PID_FILE));
+                }
                 // Leaving agents to a later SIGKILL could strand the commands they run.
                 app.state::<chat_agent::Agents>().stop_all_and_wait();
             }
         });
+    std::process::ExitCode::SUCCESS
 }
 
 #[cfg(test)]
