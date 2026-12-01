@@ -48,6 +48,7 @@ export const api = {
   bufferExport: (defaultName: string) => invoke<string | null>('buffer_export', { defaultName }),
   bufferCopy: () => invoke<void>('buffer_copy'),
   appInfo: () => invoke<AppInfo>('app_info'),
+  openUrl: (url: string) => invoke<void>('open_url', { url }),
 };
 
 export function errorText(e: unknown): string {

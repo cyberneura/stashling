@@ -29,3 +29,22 @@ pre,
   background: #52525b;
   border-radius: 3px;
 }
+
+.app-tooltip {
+  position: fixed;
+  top: 0;
+  left: 0;
+  z-index: 1000;
+  display: none;
+  max-width: 280px;
+  padding: 3px 7px;
+  border: 1px solid #52525b;
+  border-radius: 5px;
+  background: #27272a;
+  color: #f4f4f5;
+  font-size: 11px;
+  line-height: 1.35;
+  white-space: pre-wrap;
+  pointer-events: none;
+  box-shadow: 0 4px 12px rgb(0 0 0 / 0.4);
+}

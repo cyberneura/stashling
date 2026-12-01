@@ -2,6 +2,7 @@
   import { onMount, tick } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import { convertFileSrc } from '@tauri-apps/api/core';
+  import { tooltip } from './tooltip';
   import { api, errorText, relativeTime, type CommandOutput, type Item, type UserCommand } from './api';
 
   const PAGE = 100;
@@ -330,7 +331,7 @@
     {#if revolver}
       <button
         class="flex items-center gap-1 rounded-md bg-amber-600/80 px-2 py-1 text-xs hover:bg-amber-500"
-        title="Revolver running. Click to stop."
+        use:tooltip={"Revolver running. Click to stop."} aria-label="Revolver running. Click to stop."
         onclick={() => api.stopRevolver()}
       >
         <i class="bi bi-arrow-repeat"></i>{revolver}<i class="bi bi-x"></i>
@@ -338,14 +339,14 @@
     {/if}
     <button
       class="flex items-center gap-1 rounded-md px-2 py-1 text-xs {bufferOn ? 'bg-emerald-700 text-white' : 'bg-zinc-800 text-zinc-400'}"
-      title="Save every copy to the copy buffer"
+      use:tooltip={"Save every copy to the copy buffer"} aria-label="Save every copy to the copy buffer"
       onclick={toggleBuffer}
     >
       <i class="bi bi-inboxes"></i>Buffer {bufferOn ? 'ON' : 'OFF'}
     </button>
     <button
       class="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-700"
-      title="Open the copy buffer"
+      use:tooltip={"Open the copy buffer"} aria-label="Open the copy buffer"
       onclick={() => api.openBuffer()}
     >
       <i class="bi bi-box-arrow-up-right"></i>
@@ -376,7 +377,7 @@
         >
           <div
             class="flex w-5 shrink-0 cursor-grab items-center justify-center text-zinc-600 hover:text-zinc-300"
-            title="Drag to reorder"
+            use:tooltip={"Drag to reorder"} aria-label="Drag to reorder"
             role="presentation"
             onpointerdown={(e) => startDrag(e, item)}
             onclick={(e) => e.stopPropagation()}
@@ -407,29 +408,29 @@
           <!-- hover actions -->
           <div class="hover-menu absolute right-2 bottom-1 z-10 gap-1.5" onclick={(e) => e.stopPropagation()} role="presentation">
             {#if item.kind === 'text'}
-              <button class="fn hover:bg-sky-400!" title="Edit (⌘E)" onclick={() => api.openEditor(item.id)}>
+              <button class="fn hover:bg-sky-400!" use:tooltip={"Edit (⌘E)"} aria-label="Edit (⌘E)" onclick={() => api.openEditor(item.id)}>
                 <i class="bi bi-pencil-square"></i>
               </button>
-              <button class="fn hover:bg-green-400!" title="Run a command with this text" onclick={(e) => openMenu(e, item, 'command')}>
+              <button class="fn hover:bg-green-400!" use:tooltip={"Run a command with this text"} aria-label="Run a command with this text" onclick={(e) => openMenu(e, item, 'command')}>
                 <i class="bi bi-terminal"></i>
               </button>
-              <button class="fn hover:bg-violet-400!" title="Split" onclick={(e) => openMenu(e, item, 'split')}>
+              <button class="fn hover:bg-violet-400!" use:tooltip={"Split"} aria-label="Split" onclick={(e) => openMenu(e, item, 'split')}>
                 <i class="bi bi-scissors"></i>
               </button>
-              <button class="fn hover:bg-teal-400!" title="Join lines" onclick={(e) => openMenu(e, item, 'join')}>
+              <button class="fn hover:bg-teal-400!" use:tooltip={"Join lines"} aria-label="Join lines" onclick={(e) => openMenu(e, item, 'join')}>
                 <i class="bi bi-text-paragraph"></i>
               </button>
-              <button class="fn hover:bg-amber-400!" title="Revolver: copy line by line with ⌘B / ⌘⇧B" onclick={() => revolve(item)}>
+              <button class="fn hover:bg-amber-400!" use:tooltip={"Revolver: copy line by line with ⌘B / ⌘⇧B"} aria-label="Revolver: copy line by line with ⌘B / ⌘⇧B" onclick={() => revolve(item)}>
                 <i class="bi bi-arrow-repeat"></i>
               </button>
-              <button class="fn ai hover:bg-yellow-300!" title="Translate (sends the text to the AI provider)" onclick={() => translate(item)}>
+              <button class="fn ai hover:bg-yellow-300!" use:tooltip={"Translate (sends the text to the AI provider)"} aria-label="Translate (sends the text to the AI provider)" onclick={() => translate(item)}>
                 <i class="bi bi-translate"></i><span class="ai-mark">AI</span>
               </button>
-              <button class="fn ai hover:bg-indigo-300!" title="Chat with AI in Beckwell (sends the text to the AI)" onclick={() => chat(item)}>
+              <button class="fn ai hover:bg-indigo-300!" use:tooltip={"Chat with AI about this text (Claude Code / Codex / fm)"} aria-label="Chat with AI about this text (Claude Code / Codex / fm)" onclick={() => chat(item)}>
                 <i class="bi bi-chat-dots"></i><span class="ai-mark">AI</span>
               </button>
             {/if}
-            <button class="fn hover:bg-red-400!" title="Delete (⌘⌫)" onclick={() => remove(item)}>
+            <button class="fn hover:bg-red-400!" use:tooltip={"Delete (⌘⌫)"} aria-label="Delete (⌘⌫)" onclick={() => remove(item)}>
               <i class="bi bi-trash"></i>
             </button>
           </div>
@@ -452,7 +453,7 @@
                 </button>
               {:else}
                 {#each commands as cmd, ci}
-                  <button class="mi" title={cmd.command} onclick={() => runCommand(item, ci)}>
+                  <button class="mi" use:tooltip={cmd.command} onclick={() => runCommand(item, ci)}>
                     <i class="bi bi-terminal"></i>{cmd.name}
                   </button>
                 {:else}

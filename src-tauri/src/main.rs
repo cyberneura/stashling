@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod ai;
+mod chat_agent;
 mod config;
 #[cfg(target_os = "macos")]
 mod panel;
@@ -28,6 +29,9 @@ use tauri::{
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
 const MAIN: &str = "main";
+/// The single chat window; `chat_agent` sends process output only here.
+pub const CHAT_WINDOW: &str = "chat";
+const EVENT_CHAT_ITEM: &str = "chat-item";
 const PANEL_SIZE: (f64, f64) = (820.0, 520.0);
 const EVENT_HISTORY_CHANGED: &str = "history-changed";
 const EVENT_PANEL_SHOWN: &str = "panel-shown";
@@ -515,15 +519,36 @@ async fn translate_item(app: AppHandle, id: i64) -> CmdResult<Item> {
 
 #[tauri::command]
 fn chat_item(app: AppHandle, state: State<'_, AppState>, id: i64) -> CmdResult<()> {
-    let text = load_text(&state, id)?;
-    let path = state.config.lock().unwrap().beckwell_path.clone();
-    std::process::Command::new(&path)
-        .arg("-p")
-        .arg(text)
-        .spawn()
-        .map_err(|e| format!("Cannot start Beckwell ({path}): {e}"))?;
-    hide_panel(&app);
+    load_text(&state, id)?;
+    // An open chat window switches to the new item instead of opening a second
+    // one: the agent processes report to a single window.
+    if let Some(window) = app.get_webview_window(CHAT_WINDOW) {
+        window.emit_to(CHAT_WINDOW, EVENT_CHAT_ITEM, id).map_err(err)?;
+    }
+    open_aux_window(
+        &app,
+        CHAT_WINDOW.into(),
+        format!("/chat/{id}"),
+        "Stashling – Chat".into(),
+        (620.0, 720.0),
+    );
     Ok(())
+}
+
+/// Opens a link from a chat answer in the default browser. Only web links, so
+/// a crafted answer cannot launch local files or apps.
+#[tauri::command]
+fn open_url(url: String) -> CmdResult<()> {
+    let lower = url.to_ascii_lowercase();
+    if !["https://", "http://", "mailto:"].iter().any(|p| lower.starts_with(p)) {
+        return Err("Only web and mail links can be opened".into());
+    }
+    std::process::Command::new("open")
+        .arg("--")
+        .arg(&url)
+        .spawn()
+        .map(|_| ())
+        .map_err(err)
 }
 
 #[tauri::command]
@@ -1041,9 +1066,16 @@ fn main() {
             buffer_export,
             buffer_copy,
             app_info,
+            open_url,
+            chat_agent::agent_reset,
+            chat_agent::agent_start,
+            chat_agent::agent_respond,
+            chat_agent::agent_write,
+            chat_agent::agent_stop,
         ])
         .setup(|app| {
             let data_dir = app.path().app_data_dir()?;
+            app.manage(chat_agent::Agents::new(data_dir.join("chat-workspace")));
             let images_dir = data_dir.join("images");
             std::fs::create_dir_all(&images_dir)?;
             let store = Store::open(&data_dir.join("history.sqlite3"))
@@ -1100,6 +1132,9 @@ fn main() {
         .on_window_event(|window, event| {
             if window.label() != MAIN {
                 if let WindowEvent::Destroyed = event {
+                    if window.label() == CHAT_WINDOW {
+                        window.state::<chat_agent::Agents>().close_all();
+                    }
                     let app = window.app_handle().clone();
                     let handle = app.clone();
                     let _ = app.run_on_main_thread(move || {
@@ -1129,8 +1164,14 @@ fn main() {
                 _ => {}
             }
         })
-        .run(tauri::generate_context!())
-        .expect("Stashling starts");
+        .build(tauri::generate_context!())
+        .expect("Stashling starts")
+        .run(|app, event| {
+            if let tauri::RunEvent::Exit = event {
+                // Leaving agents to a later SIGKILL could strand the commands they run.
+                app.state::<chat_agent::Agents>().stop_all_and_wait();
+            }
+        });
 }
 
 #[cfg(test)]
