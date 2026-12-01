@@ -60,6 +60,7 @@ struct AppState {
     buffer: Mutex<String>,
     buffer_enabled: AtomicBool,
     revolver: Mutex<Revolver>,
+    tools: Mutex<Tools>,
     hotkeys: Mutex<Hotkeys>,
     panel: AtomicBool,
     has_key: AtomicBool,
@@ -341,6 +342,21 @@ fn load_item(state: &AppState, id: i64) -> CmdResult<Item> {
         .ok_or_else(|| "The item no longer exists".to_string())
 }
 
+/// Texts of the text items among `ids`, in that order. Images are skipped.
+fn load_texts(state: &AppState, ids: &[i64]) -> CmdResult<Vec<String>> {
+    let store = state.store.lock().unwrap();
+    let mut texts = Vec::with_capacity(ids.len());
+    for id in ids {
+        if let Some(text) = store.get(*id).map_err(err)?.and_then(|item| item.text) {
+            texts.push(text);
+        }
+    }
+    if texts.is_empty() {
+        return Err("None of the selected items is text".into());
+    }
+    Ok(texts)
+}
+
 fn load_text(state: &AppState, id: i64) -> CmdResult<String> {
     load_item(state, id)?
         .text
@@ -362,6 +378,20 @@ fn paste_item(app: AppHandle, state: State<'_, AppState>, id: i64, paste: bool) 
     let count = write_clipboard(&state, &item_content(&item)?)?;
     let _ = state.store.lock().unwrap().move_item(id, None);
     let _ = app.emit(EVENT_HISTORY_CHANGED, ());
+    finish_paste(&app, &state, count, paste)
+}
+
+/// Pastes the text items among `ids` as one text, one item per line, in the given order.
+#[tauri::command]
+fn paste_items(app: AppHandle, state: State<'_, AppState>, ids: Vec<i64>, paste: bool) -> CmdResult<PasteOutcome> {
+    let texts = load_texts(&state, &ids)?;
+    let count = write_clipboard(&state, &Content::Text(texts.join("\n")))?;
+    finish_paste(&app, &state, count, paste)
+}
+
+/// After the clipboard holds what to paste (change count `count`): hides the
+/// panel and, for `paste`, sends ⌘V to the app the panel was opened over.
+fn finish_paste(app: &AppHandle, state: &AppState, count: isize, paste: bool) -> CmdResult<PasteOutcome> {
     if paste && !pasteboard::accessibility_trusted(false) {
         // Keep the panel open so the explanation can be read.
         pasteboard::accessibility_trusted(true);
@@ -372,7 +402,7 @@ fn paste_item(app: AppHandle, state: State<'_, AppState>, id: i64, paste: bool) 
             ),
         });
     }
-    hide_panel(&app);
+    hide_panel(app);
     if !paste {
         return Ok(PasteOutcome {
             pasted: false,
@@ -396,6 +426,16 @@ fn paste_item(app: AppHandle, state: State<'_, AppState>, id: i64, paste: bool) 
         pasted: true,
         notice: None,
     })
+}
+
+#[tauri::command]
+fn delete_items(app: AppHandle, state: State<'_, AppState>, ids: Vec<i64>) -> CmdResult<()> {
+    let store = state.store.lock().unwrap();
+    let images = store.delete_many(&ids).map_err(err)?;
+    remove_unused_images(&store, images);
+    drop(store);
+    let _ = app.emit(EVENT_HISTORY_CHANGED, ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -625,11 +665,11 @@ fn refresh_revolver_ui(app: &AppHandle) {
     let _ = app.emit(EVENT_REVOLVER_CHANGED, title);
 }
 
-#[tauri::command]
-fn start_revolver(app: AppHandle, state: State<'_, AppState>, id: i64) -> CmdResult<usize> {
-    let lines = text_tools::split_lines(&load_text(&state, id)?);
+/// Starts the revolver over `lines` and registers its hotkeys.
+fn start_revolver(app: &AppHandle, lines: Vec<String>) -> CmdResult<usize> {
+    let state = app.state::<AppState>();
     if lines.is_empty() {
-        return Err("No lines to revolve".into());
+        return Err("Nothing to revolve".into());
     }
     let n = lines.len();
     {
@@ -653,9 +693,120 @@ fn start_revolver(app: AppHandle, state: State<'_, AppState>, id: i64) -> CmdRes
         }
     }
     state.revolver.lock().unwrap().start(lines);
-    hide_panel(&app);
-    refresh_revolver_ui(&app);
+    refresh_revolver_ui(app);
     Ok(n)
+}
+
+/// Entries shown in the Tools window: revolver lines or palette buttons.
+#[derive(Default, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Tools {
+    mode: String,
+    entries: Vec<String>,
+    /// Revolver position (the line last put on the clipboard).
+    index: Option<usize>,
+}
+
+const TOOLS_WINDOW: &str = "tools";
+const EVENT_TOOLS_CHANGED: &str = "tools-changed";
+
+/// Opens the Tools window on `texts` in `mode` ("revolver" or "palette").
+/// With `split`, a single multi-line text is split into lines, as clipboard-revolver
+/// and clipboard-palette did; otherwise each text is one entry.
+fn open_tools_with(app: &AppHandle, mode: &str, texts: Vec<String>, split: bool) -> CmdResult<usize> {
+    let entries = if split && texts.len() == 1 {
+        text_tools::split_lines(&texts[0])
+    } else {
+        texts
+    };
+    if entries.is_empty() {
+        return Err("Nothing to show".into());
+    }
+    let state = app.state::<AppState>();
+    let n = entries.len();
+    match mode {
+        "revolver" => {
+            start_revolver(app, entries.clone())?;
+        }
+        "palette" => stop_revolver_inner(app),
+        _ => return Err(format!("unknown mode {mode}")),
+    }
+    *state.tools.lock().unwrap() = Tools {
+        mode: mode.to_string(),
+        entries,
+        index: None,
+    };
+    let _ = app.emit_to(TOOLS_WINDOW, EVENT_TOOLS_CHANGED, ());
+    open_aux_window(
+        app,
+        TOOLS_WINDOW.into(),
+        "/tools".into(),
+        "Stashling – Tools".into(),
+        (480.0, 560.0),
+    );
+    Ok(n)
+}
+
+#[tauri::command]
+fn open_tools(app: AppHandle, state: State<'_, AppState>, mode: String, ids: Vec<i64>) -> CmdResult<usize> {
+    let texts = load_texts(&state, &ids)?;
+    // Only a single selected item is split into lines; with an image also selected
+    // the remaining text stays one entry.
+    open_tools_with(&app, &mode, texts, ids.len() == 1)
+}
+
+#[tauri::command]
+fn tools_state(state: State<'_, AppState>) -> Tools {
+    let mut tools = state.tools.lock().unwrap().clone();
+    if tools.mode == "revolver" {
+        tools.index = state.revolver.lock().unwrap().position().and_then(|(i, _)| i);
+    }
+    tools
+}
+
+/// Puts entry `index` on the clipboard: a revolver jump or a palette button.
+#[tauri::command]
+fn tools_pick(app: AppHandle, state: State<'_, AppState>, index: usize) -> CmdResult<()> {
+    let (mode, entry) = {
+        let tools = state.tools.lock().unwrap();
+        (tools.mode.clone(), tools.entries.get(index).cloned())
+    };
+    // A stopped revolver keeps its entries on screen; clicking one copies it like
+    // the palette does, without restarting the revolver and its hotkeys.
+    let running = mode == "revolver" && state.revolver.lock().unwrap().position().is_some();
+    let text = if running {
+        state.revolver.lock().unwrap().select(index)
+    } else {
+        entry
+    }
+    .ok_or("No such entry")?;
+    write_clipboard(&state, &Content::Text(text))?;
+    if running {
+        refresh_revolver_ui(&app);
+    }
+    Ok(())
+}
+
+/// Switches the Tools window between revolver and palette on the same entries.
+/// Choosing revolver (again) restarts it, e.g. after Stop from the menu bar.
+#[tauri::command]
+fn tools_set_mode(app: AppHandle, state: State<'_, AppState>, mode: String) -> CmdResult<()> {
+    let entries = state.tools.lock().unwrap().entries.clone();
+    match mode.as_str() {
+        "revolver" => {
+            start_revolver(&app, entries)?;
+        }
+        "palette" => stop_revolver_inner(&app),
+        _ => return Err(format!("unknown mode {mode}")),
+    }
+    state.tools.lock().unwrap().mode = mode;
+    let _ = app.emit_to(TOOLS_WINDOW, EVENT_TOOLS_CHANGED, ());
+    Ok(())
+}
+
+#[tauri::command]
+fn revolver_step_command(app: AppHandle, forward: bool) {
+    revolver_step(&app, forward);
 }
 
 fn stop_revolver_inner(app: &AppHandle) {
@@ -684,19 +835,17 @@ fn revolver_status(state: State<'_, AppState>) -> Option<String> {
 
 fn revolver_step(app: &AppHandle, forward: bool) {
     let state = app.state::<AppState>();
-    let line = {
+    // Hold the revolver while writing so a stop or a switch to the palette (which
+    // take this lock) cannot be overtaken by a step already in progress.
+    let result = {
         let mut r = state.revolver.lock().unwrap();
-        if forward {
-            r.next()
-        } else {
-            r.prev()
-        }
+        let line = if forward { r.next() } else { r.prev() };
+        line.map(|line| write_clipboard(&state, &Content::Text(line)))
     };
-    if let Some(line) = line {
-        if let Err(e) = write_clipboard(&state, &Content::Text(line)) {
-            notify_error(app, e);
-        }
-        refresh_revolver_ui(app);
+    match result {
+        Some(Ok(_)) => refresh_revolver_ui(app),
+        Some(Err(e)) => notify_error(app, e),
+        None => {}
     }
 }
 
@@ -843,7 +992,14 @@ fn open_aux_window(app: &AppHandle, label: String, route: String, title: String,
             Ok(w) => {
                 let _ = w.set_focus();
             }
-            Err(e) => eprintln!("stashling: cannot open window: {e}"),
+            Err(e) => {
+                eprintln!("stashling: cannot open window: {e}");
+                // Without the window there is no way to see or stop the revolver.
+                if label == TOOLS_WINDOW {
+                    stop_revolver_inner(&handle);
+                }
+                notify_error(&handle, format!("Cannot open the window: {e}"));
+            }
         }
     });
 }
@@ -876,14 +1032,19 @@ fn open_buffer(app: AppHandle) {
 #[serde(rename_all = "camelCase")]
 struct AppInfo {
     hotkey: String,
+    revolver_next_hotkey: String,
+    revolver_prev_hotkey: String,
     accessibility: bool,
     version: String,
 }
 
 #[tauri::command]
 fn app_info(app: AppHandle, state: State<'_, AppState>) -> AppInfo {
+    let cfg = state.config.lock().unwrap().clone();
     AppInfo {
-        hotkey: state.config.lock().unwrap().hotkey.clone(),
+        hotkey: cfg.hotkey,
+        revolver_next_hotkey: cfg.revolver_next_hotkey,
+        revolver_prev_hotkey: cfg.revolver_prev_hotkey,
         accessibility: pasteboard::accessibility_trusted(false),
         version: app.package_info().version.to_string(),
     }
@@ -1054,7 +1215,13 @@ fn main() {
             chat_item,
             list_commands,
             run_command,
-            start_revolver,
+            paste_items,
+            delete_items,
+            open_tools,
+            tools_state,
+            tools_pick,
+            tools_set_mode,
+            revolver_step_command,
             stop_revolver,
             revolver_status,
             open_editor,
@@ -1100,6 +1267,7 @@ fn main() {
                 buffer: Mutex::new(buffer),
                 buffer_enabled: AtomicBool::new(buffer_enabled),
                 revolver: Mutex::new(Revolver::default()),
+                tools: Mutex::new(Tools::default()),
                 hotkeys: Mutex::new(Hotkeys {
                     main: None,
                     revolver_next: None,
@@ -1134,6 +1302,9 @@ fn main() {
                 if let WindowEvent::Destroyed = event {
                     if window.label() == CHAT_WINDOW {
                         window.state::<chat_agent::Agents>().close_all();
+                    }
+                    if window.label() == TOOLS_WINDOW {
+                        stop_revolver_inner(window.app_handle());
                     }
                     let app = window.app_handle().clone();
                     let handle = app.clone();

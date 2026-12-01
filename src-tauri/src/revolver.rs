@@ -28,6 +28,13 @@ impl Revolver {
         }
     }
 
+    /// Jumps to `index` (as when a line is clicked in the Tools window).
+    pub fn select(&mut self, index: usize) -> Option<String> {
+        let line = self.lines.get(index)?.clone();
+        self.index = Some(index);
+        Some(line)
+    }
+
     pub fn next(&mut self) -> Option<String> {
         let n = self.lines.len();
         if n == 0 {
@@ -84,6 +91,21 @@ mod tests {
         let got: Vec<_> = (0..4).map(|_| r.prev().unwrap()).collect();
         // Assert
         assert_eq!(got, vec!["c", "b", "a", "c"]);
+    }
+
+    #[test]
+    fn select_jumps_and_next_continues_from_there() {
+        // Arrange
+        let mut r = revolver(&["a", "b", "c"]);
+        // Act
+        let picked = r.select(1);
+        let after = r.next();
+        let out_of_range = r.select(9);
+        // Assert
+        assert_eq!(picked.as_deref(), Some("b"));
+        assert_eq!(after.as_deref(), Some("c"));
+        assert_eq!(out_of_range, None);
+        assert_eq!(r.position(), Some((Some(2), 3)));
     }
 
     #[test]
