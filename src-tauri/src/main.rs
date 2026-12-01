@@ -221,7 +221,16 @@ fn handle_request(app: &AppHandle, request: inbox::Request) -> CmdResult<()> {
         request.entries.into_iter().map(|e| (e.label, e.text)).unzip();
     match request.action {
         inbox::Action::Add => {
-            add_texts(app, &app.state::<AppState>(), &texts)?;
+            let state = app.state::<AppState>();
+            add_texts(app, &state, &texts)?;
+            // Repeated CLI adds would otherwise grow past max_items until the next
+            // copy. Not done for split/join/translate results, whose source item
+            // must stay even when the history is full.
+            let store = state.store.lock().unwrap();
+            let max = state.config.lock().unwrap().max_items.max(1);
+            if let Ok(removed) = store.prune(max) {
+                remove_unused_images(&store, removed);
+            }
         }
         inbox::Action::Revolver => {
             open_tools_with(app, "revolver", texts, labels, false)?;
@@ -522,15 +531,12 @@ fn move_item(app: AppHandle, state: State<'_, AppState>, id: i64, above_id: Opti
 }
 
 fn add_texts(app: &AppHandle, state: &AppState, texts: &[String]) -> CmdResult<Vec<Item>> {
-    let items = {
-        let store = state.store.lock().unwrap();
-        let items = store.add_many_at_top(texts).map_err(err)?;
-        let max = state.config.lock().unwrap().max_items.max(1);
-        if let Ok(removed) = store.prune(max) {
-            remove_unused_images(&store, removed);
-        }
-        items
-    };
+    let items = state
+        .store
+        .lock()
+        .unwrap()
+        .add_many_at_top(texts)
+        .map_err(err)?;
     let _ = app.emit(EVENT_HISTORY_CHANGED, ());
     Ok(items)
 }
