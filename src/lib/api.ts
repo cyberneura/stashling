@@ -1,0 +1,61 @@
+import { invoke } from '@tauri-apps/api/core';
+
+export type Item = {
+  id: number;
+  kind: 'text' | 'image';
+  text: string | null;
+  imagePath: string | null;
+  width: number | null;
+  height: number | null;
+  sourceApp: string | null;
+  createdAt: number;
+  updatedAt: number;
+};
+
+export type UserCommand = { name: string; command: string };
+export type CommandOutput = { stdout: string; stderr: string; code: number | null };
+export type PasteOutcome = { pasted: boolean; notice: string | null };
+export type BufferState = { text: string; enabled: boolean };
+export type AppInfo = { hotkey: string; accessibility: boolean; version: string };
+
+export const api = {
+  listItems: (query: string, offset: number, limit: number) =>
+    invoke<Item[]>('list_items', { query, offset, limit }),
+  getItem: (id: number) => invoke<Item | null>('get_item', { id }),
+  pasteItem: (id: number, paste: boolean) => invoke<PasteOutcome>('paste_item', { id, paste }),
+  deleteItem: (id: number) => invoke<void>('delete_item', { id }),
+  updateItemText: (id: number, text: string) => invoke<void>('update_item_text', { id, text }),
+  moveItem: (id: number, aboveId: number | null) => invoke<void>('move_item', { id, aboveId }),
+  addText: (text: string) => invoke<Item>('add_text', { text }),
+  splitItem: (id: number, mode: 'lines' | 'paragraphs') => invoke<number>('split_item', { id, mode }),
+  joinItem: (id: number, ai: boolean) => invoke<Item>('join_item', { id, ai }),
+  translateItem: (id: number) => invoke<Item>('translate_item', { id }),
+  chatItem: (id: number) => invoke<void>('chat_item', { id }),
+  listCommands: () => invoke<UserCommand[]>('list_commands'),
+  runCommand: (id: number, index: number, name: string) =>
+    invoke<CommandOutput>('run_command', { id, index, name }),
+  startRevolver: (id: number) => invoke<number>('start_revolver', { id }),
+  stopRevolver: () => invoke<void>('stop_revolver'),
+  revolverStatus: () => invoke<string | null>('revolver_status'),
+  openEditor: (id: number) => invoke<void>('open_editor', { id }),
+  openBuffer: () => invoke<void>('open_buffer'),
+  closePanel: () => invoke<void>('close_panel'),
+  bufferGet: () => invoke<BufferState>('buffer_get'),
+  bufferSet: (text: string) => invoke<void>('buffer_set', { text }),
+  bufferSetEnabled: (enabled: boolean) => invoke<void>('buffer_set_enabled', { enabled }),
+  bufferExport: (defaultName: string) => invoke<string | null>('buffer_export', { defaultName }),
+  bufferCopy: () => invoke<void>('buffer_copy'),
+  appInfo: () => invoke<AppInfo>('app_info'),
+};
+
+export function errorText(e: unknown): string {
+  return typeof e === 'string' ? e : e instanceof Error ? e.message : String(e);
+}
+
+export function relativeTime(ms: number): string {
+  const s = Math.max(0, Math.round((Date.now() - ms) / 1000));
+  if (s < 60) return `${s}s`;
+  if (s < 3600) return `${Math.floor(s / 60)}m`;
+  if (s < 86400) return `${Math.floor(s / 3600)}h`;
+  return `${Math.floor(s / 86400)}d`;
+}

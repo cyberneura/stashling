@@ -1,0 +1,31 @@
+@import 'tailwindcss';
+
+:root {
+  --ai: #c9a56a;
+}
+
+html,
+body {
+  margin: 0;
+  height: 100%;
+  overflow: hidden;
+  font-family: -apple-system, BlinkMacSystemFont, 'Hiragino Sans', sans-serif;
+  color: #e4e4e7;
+  user-select: none;
+  -webkit-user-select: none;
+}
+
+textarea,
+pre,
+.selectable {
+  user-select: text;
+  -webkit-user-select: text;
+}
+
+.scrollbar-thin::-webkit-scrollbar {
+  width: 6px;
+}
+.scrollbar-thin::-webkit-scrollbar-thumb {
+  background: #52525b;
+  border-radius: 3px;
+}

@@ -1,0 +1,535 @@
+<script lang="ts">
+  import { onMount, tick } from 'svelte';
+  import { listen } from '@tauri-apps/api/event';
+  import { convertFileSrc } from '@tauri-apps/api/core';
+  import { api, errorText, relativeTime, type CommandOutput, type Item, type UserCommand } from './api';
+
+  const PAGE = 100;
+
+  let items = $state<Item[]>([]);
+  let query = $state('');
+  let selected = $state(0);
+  let hasMore = $state(true);
+  let busyId = $state<number | null>(null);
+  let notice = $state<{ text: string; error: boolean } | null>(null);
+  let menu = $state<{ id: number; kind: 'split' | 'join' | 'command' } | null>(null);
+  let commands = $state<UserCommand[]>([]);
+  let output = $state<CommandOutput | null>(null);
+  let revolver = $state<string | null>(null);
+  let bufferOn = $state(false);
+  let hotkey = $state('');
+  let drag = $state<{ id: number; target: number } | null>(null);
+
+  let searchEl: HTMLInputElement | undefined = $state();
+  let listEl: HTMLDivElement | undefined = $state();
+  let noticeTimer: ReturnType<typeof setTimeout> | undefined;
+  let searchTimer: ReturnType<typeof setTimeout> | undefined;
+
+  const current = $derived(items[selected] ?? null);
+
+  function showNotice(text: string, error = false) {
+    notice = { text, error };
+    clearTimeout(noticeTimer);
+    noticeTimer = setTimeout(() => (notice = null), error ? 6000 : 2500);
+  }
+
+  // Responses to superseded requests are dropped so pages from an old query
+  // or an old list are never appended to the current one.
+  let loadSeq = 0;
+  let loadingMore = false;
+
+  async function load(reset = true) {
+    if (!reset && loadingMore) return;
+    const seq = reset ? ++loadSeq : loadSeq;
+    if (!reset) loadingMore = true;
+    try {
+      const offset = reset ? 0 : items.length;
+      const page = await api.listItems(query, offset, PAGE);
+      if (seq !== loadSeq) return;
+      if (reset) {
+        items = page;
+      } else {
+        const seen = new Set(items.map((i) => i.id));
+        items = [...items, ...page.filter((i) => !seen.has(i.id))];
+      }
+      hasMore = page.length === PAGE;
+      if (selected >= items.length) selected = Math.max(0, items.length - 1);
+    } catch (e) {
+      showNotice(errorText(e), true);
+    } finally {
+      if (!reset) loadingMore = false;
+    }
+  }
+
+  async function refreshStatus() {
+    const [buf, rev, info] = await Promise.all([api.bufferGet(), api.revolverStatus(), api.appInfo()]);
+    bufferOn = buf.enabled;
+    revolver = rev;
+    hotkey = info.hotkey;
+  }
+
+  onMount(() => {
+    load();
+    refreshStatus();
+    api.listCommands().then((c) => (commands = c));
+    const unlisten = [
+      listen('history-changed', () => load()),
+      listen('panel-shown', async () => {
+        query = '';
+        selected = 0;
+        menu = null;
+        output = null;
+        await load();
+        await refreshStatus();
+        commands = await api.listCommands();
+        listEl?.scrollTo({ top: 0 });
+        await tick();
+        searchEl?.focus();
+      }),
+      listen('buffer-changed', () => api.bufferGet().then((b) => (bufferOn = b.enabled))),
+      listen<string | null>('revolver-changed', (e) => (revolver = e.payload)),
+      listen<string>('notice', (e) => showNotice(e.payload, true)),
+    ];
+    return () => unlisten.forEach((p) => p.then((f) => f()));
+  });
+
+  function onQueryInput() {
+    clearTimeout(searchTimer);
+    searchTimer = setTimeout(() => {
+      selected = 0;
+      load();
+    }, 120);
+  }
+
+  function scrollSelectedIntoView() {
+    tick().then(() => {
+      listEl?.querySelector(`[data-index="${selected}"]`)?.scrollIntoView({ block: 'nearest' });
+    });
+  }
+
+  async function run<T>(id: number, action: () => Promise<T>): Promise<T | undefined> {
+    busyId = id;
+    menu = null;
+    try {
+      return await action();
+    } catch (e) {
+      showNotice(errorText(e), true);
+      return undefined;
+    } finally {
+      busyId = null;
+    }
+  }
+
+  async function paste(item: Item, pasteIt = true) {
+    const r = await run(item.id, () => api.pasteItem(item.id, pasteIt));
+    if (r?.notice) showNotice(r.notice, true);
+  }
+
+  async function remove(item: Item) {
+    await run(item.id, () => api.deleteItem(item.id));
+  }
+
+  async function split(item: Item, mode: 'lines' | 'paragraphs') {
+    const n = await run(item.id, () => api.splitItem(item.id, mode));
+    if (n) {
+      selected = 0;
+      showNotice(`Split into ${n} items`);
+    }
+  }
+
+  async function join(item: Item, ai: boolean) {
+    const r = await run(item.id, () => api.joinItem(item.id, ai));
+    if (r) {
+      selected = 0;
+      showNotice(ai ? 'Smart-joined (AI) as a new item' : 'Joined as a new item');
+    }
+  }
+
+  async function translate(item: Item) {
+    const r = await run(item.id, () => api.translateItem(item.id));
+    if (r) {
+      selected = 0;
+      showNotice('Translated as a new item');
+    }
+  }
+
+  async function chat(item: Item) {
+    await run(item.id, () => api.chatItem(item.id));
+  }
+
+  async function revolve(item: Item) {
+    const n = await run(item.id, () => api.startRevolver(item.id));
+    if (n) showNotice(`Revolver: ${n} lines`);
+  }
+
+  async function runCommand(item: Item, index: number) {
+    const r = await run(item.id, () => api.runCommand(item.id, index, commands[index].name));
+    if (r) output = r;
+  }
+
+  async function saveOutput() {
+    if (!output) return;
+    const text = output.stdout.replace(/\n$/, '');
+    output = null;
+    if (!text) return;
+    try {
+      await api.addText(text);
+      selected = 0;
+    } catch (e) {
+      showNotice(errorText(e), true);
+    }
+  }
+
+  async function toggleBuffer() {
+    bufferOn = !bufferOn;
+    await api.bufferSetEnabled(bufferOn);
+  }
+
+  function onKeydown(e: KeyboardEvent) {
+    if (e.isComposing) return;
+    const item = current;
+    if (e.key === 'Escape') {
+      e.preventDefault();
+      if (output) output = null;
+      else if (menu) menu = null;
+      else api.closePanel();
+      return;
+    }
+    if (output) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      selected = Math.min(items.length - 1, selected + 1);
+      scrollSelectedIntoView();
+      if (hasMore && selected > items.length - 10) load(false);
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      selected = Math.max(0, selected - 1);
+      scrollSelectedIntoView();
+    } else if (e.key === 'Enter' && item) {
+      e.preventDefault();
+      paste(item, !e.metaKey);
+    } else if (e.metaKey && /^[1-9]$/.test(e.key)) {
+      const target = items[Number(e.key) - 1];
+      if (target) {
+        e.preventDefault();
+        paste(target);
+      }
+    } else if (e.metaKey && e.key === 'Backspace' && item) {
+      e.preventDefault();
+      remove(item);
+    } else if (e.metaKey && e.key.toLowerCase() === 'e' && item?.kind === 'text') {
+      e.preventDefault();
+      api.openEditor(item.id);
+    }
+  }
+
+  function onListScroll() {
+    if (!listEl || !hasMore) return;
+    if (listEl.scrollTop + listEl.clientHeight > listEl.scrollHeight - 200) {
+      load(false);
+    }
+  }
+
+  // Reorder with pointer events: HTML5 drag-and-drop is swallowed by the
+  // webview's native file-drop handling.
+  function startDrag(e: PointerEvent, item: Item) {
+    e.preventDefault();
+    e.stopPropagation();
+    const index = items.findIndex((i) => i.id === item.id);
+    drag = { id: item.id, target: index };
+    window.addEventListener('pointermove', onDragMove);
+    window.addEventListener('pointerup', endDrag, { once: true });
+  }
+
+  function onDragMove(e: PointerEvent) {
+    if (!drag || !listEl) return;
+    const rows = Array.from(listEl.querySelectorAll<HTMLElement>('[data-index]'));
+    let target = rows.length;
+    for (const row of rows) {
+      const r = row.getBoundingClientRect();
+      if (e.clientY < r.top + r.height / 2) {
+        target = Number(row.dataset.index);
+        break;
+      }
+    }
+    drag = { ...drag, target };
+    const lr = listEl.getBoundingClientRect();
+    if (e.clientY < lr.top + 30) listEl.scrollBy(0, -12);
+    else if (e.clientY > lr.bottom - 30) listEl.scrollBy(0, 12);
+  }
+
+  async function endDrag() {
+    window.removeEventListener('pointermove', onDragMove);
+    if (!drag) return;
+    const { id, target } = drag;
+    drag = null;
+    const from = items.findIndex((i) => i.id === id);
+    if (target === from || target === from + 1) return;
+    // `target` is the gap index in the current list (0 = above the first row).
+    const above = target === 0 ? null : items[target - 1];
+    const moved = items[from];
+    const next = items.filter((i) => i.id !== id);
+    const insertAt = above ? next.findIndex((i) => i.id === above.id) + 1 : 0;
+    next.splice(insertAt, 0, moved);
+    items = next;
+    selected = insertAt;
+    try {
+      await api.moveItem(id, above ? above.id : null);
+    } catch (e) {
+      showNotice(errorText(e), true);
+      load();
+    }
+  }
+
+  function preview(item: Item): string {
+    return (item.text ?? '').replace(/\s+/g, ' ').trim().slice(0, 300);
+  }
+
+  function formatHotkey(spec: string): string {
+    const map: Record<string, string> = { alt: '⌥', option: '⌥', command: '⌘', cmd: '⌘', super: '⌘', shift: '⇧', control: '⌃', ctrl: '⌃' };
+    return spec
+      .split('+')
+      .map((k) => map[k.trim().toLowerCase()] ?? k.trim().toUpperCase())
+      .join('');
+  }
+
+  function lineCount(text: string | null): number {
+    return text ? text.replace(/\n+$/, '').split('\n').length : 0;
+  }
+</script>
+
+<svelte:window onkeydown={onKeydown} />
+
+<div class="relative flex h-screen flex-col overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900/97 shadow-2xl">
+  <!-- header -->
+  <div class="flex items-center gap-2 border-b border-zinc-800 px-3 py-2">
+    <i class="bi bi-clipboard2-data text-lg text-zinc-400"></i>
+    <input
+      bind:this={searchEl}
+      bind:value={query}
+      oninput={onQueryInput}
+      class="flex-1 rounded-md border border-zinc-700 bg-zinc-800 px-3 py-1.5 text-sm outline-none focus:border-sky-500"
+      placeholder="Search clipboard history"
+      spellcheck="false"
+      autocomplete="off"
+    />
+    {#if revolver}
+      <button
+        class="flex items-center gap-1 rounded-md bg-amber-600/80 px-2 py-1 text-xs hover:bg-amber-500"
+        title="Revolver running. Click to stop."
+        onclick={() => api.stopRevolver()}
+      >
+        <i class="bi bi-arrow-repeat"></i>{revolver}<i class="bi bi-x"></i>
+      </button>
+    {/if}
+    <button
+      class="flex items-center gap-1 rounded-md px-2 py-1 text-xs {bufferOn ? 'bg-emerald-700 text-white' : 'bg-zinc-800 text-zinc-400'}"
+      title="Save every copy to the copy buffer"
+      onclick={toggleBuffer}
+    >
+      <i class="bi bi-inboxes"></i>Buffer {bufferOn ? 'ON' : 'OFF'}
+    </button>
+    <button
+      class="rounded-md bg-zinc-800 px-2 py-1 text-xs text-zinc-300 hover:bg-zinc-700"
+      title="Open the copy buffer"
+      onclick={() => api.openBuffer()}
+    >
+      <i class="bi bi-box-arrow-up-right"></i>
+    </button>
+  </div>
+
+  <div class="flex min-h-0 flex-1">
+    <!-- list -->
+    <div
+      bind:this={listEl}
+      onscroll={onListScroll}
+      class="scrollbar-thin w-[470px] shrink-0 overflow-y-auto border-r border-zinc-800"
+      class:cursor-grabbing={drag}
+    >
+      {#each items as item, index (item.id)}
+        {#if drag && drag.target === index}
+          <div class="mx-2 h-0.5 rounded bg-sky-400"></div>
+        {/if}
+        <div
+          data-index={index}
+          class="row group relative flex cursor-pointer items-stretch gap-1 border-b border-zinc-800/70 py-1.5 pr-2 {selected === index ? 'bg-sky-700/60' : 'hover:bg-zinc-800'}"
+          class:opacity-40={drag?.id === item.id}
+          onclick={() => paste(item)}
+          onmouseenter={() => !drag && (selected = index)}
+          role="button"
+          tabindex="-1"
+          onkeydown={() => {}}
+        >
+          <div
+            class="flex w-5 shrink-0 cursor-grab items-center justify-center text-zinc-600 hover:text-zinc-300"
+            title="Drag to reorder"
+            role="presentation"
+            onpointerdown={(e) => startDrag(e, item)}
+            onclick={(e) => e.stopPropagation()}
+          >
+            <i class="bi bi-grip-vertical"></i>
+          </div>
+          <div class="w-4 shrink-0 pt-0.5 text-right text-[10px] text-zinc-500">
+            {index < 9 ? index + 1 : ''}
+          </div>
+          <div class="min-w-0 flex-1 pl-1">
+            {#if item.kind === 'image' && item.imagePath}
+              <img
+                src={convertFileSrc(item.imagePath)}
+                alt=""
+                class="max-h-16 max-w-[200px] rounded border border-zinc-700 object-contain"
+                loading="lazy"
+              />
+            {:else}
+              <div class="line-clamp-2 text-[13px] leading-snug break-all">{preview(item)}</div>
+            {/if}
+            <div class="mt-0.5 truncate text-[10px] text-zinc-500">
+              {relativeTime(item.updatedAt)}{item.sourceApp ? ` · ${item.sourceApp}` : ''}
+              {#if item.kind === 'text' && lineCount(item.text) > 1}· {lineCount(item.text)} lines{/if}
+              {#if item.kind === 'image'}· {item.width}×{item.height}{/if}
+            </div>
+          </div>
+
+          <!-- hover actions -->
+          <div class="hover-menu absolute right-2 bottom-1 z-10 gap-1.5" onclick={(e) => e.stopPropagation()} role="presentation">
+            {#if item.kind === 'text'}
+              <button class="fn hover:bg-sky-400!" title="Edit (⌘E)" onclick={() => api.openEditor(item.id)}>
+                <i class="bi bi-pencil-square"></i>
+              </button>
+              <button class="fn hover:bg-green-400!" title="Run a command with this text" onclick={() => (menu = { id: item.id, kind: 'command' })}>
+                <i class="bi bi-terminal"></i>
+              </button>
+              <button class="fn hover:bg-violet-400!" title="Split" onclick={() => (menu = { id: item.id, kind: 'split' })}>
+                <i class="bi bi-scissors"></i>
+              </button>
+              <button class="fn hover:bg-teal-400!" title="Join lines" onclick={() => (menu = { id: item.id, kind: 'join' })}>
+                <i class="bi bi-text-paragraph"></i>
+              </button>
+              <button class="fn hover:bg-amber-400!" title="Revolver: copy line by line with ⌘B / ⌘⇧B" onclick={() => revolve(item)}>
+                <i class="bi bi-arrow-repeat"></i>
+              </button>
+              <button class="fn ai hover:bg-yellow-300!" title="Translate (sends the text to the AI provider)" onclick={() => translate(item)}>
+                <i class="bi bi-translate"></i><span class="ai-mark">AI</span>
+              </button>
+              <button class="fn ai hover:bg-indigo-300!" title="Chat with AI in Beckwell (sends the text to the AI)" onclick={() => chat(item)}>
+                <i class="bi bi-chat-dots"></i><span class="ai-mark">AI</span>
+              </button>
+            {/if}
+            <button class="fn hover:bg-red-400!" title="Delete (⌘⌫)" onclick={() => remove(item)}>
+              <i class="bi bi-trash"></i>
+            </button>
+          </div>
+
+          {#if menu?.id === item.id}
+            <div
+              class="absolute right-2 bottom-9 z-30 min-w-52 rounded-lg border border-zinc-600 bg-zinc-800 py-1 text-sm shadow-xl"
+              onclick={(e) => e.stopPropagation()}
+              role="menu"
+              tabindex="-1"
+              onkeydown={() => {}}
+            >
+              {#if menu?.kind === 'split'}
+                <button class="mi" onclick={() => split(item, 'lines')}><i class="bi bi-list"></i>Split by line</button>
+                <button class="mi" onclick={() => split(item, 'paragraphs')}><i class="bi bi-paragraph"></i>Split by blank line</button>
+              {:else if menu?.kind === 'join'}
+                <button class="mi" onclick={() => join(item, false)}><i class="bi bi-text-paragraph"></i>Join wrapped lines (local)</button>
+                <button class="mi" onclick={() => join(item, true)}>
+                  <i class="bi bi-stars" style="color: var(--ai)"></i>Smart join<span class="ai-inline">AI</span>
+                </button>
+              {:else}
+                {#each commands as cmd, ci}
+                  <button class="mi" title={cmd.command} onclick={() => runCommand(item, ci)}>
+                    <i class="bi bi-terminal"></i>{cmd.name}
+                  </button>
+                {:else}
+                  <div class="px-3 py-1.5 text-xs text-zinc-400">No commands. Add them under <code>commands:</code> in config.yaml.</div>
+                {/each}
+              {/if}
+            </div>
+          {/if}
+
+          {#if busyId === item.id}
+            <div class="absolute inset-0 z-40 flex cursor-progress items-center justify-center bg-black/40">
+              <div class="h-5 w-5 animate-spin rounded-full border-2 border-white/30 border-t-white"></div>
+            </div>
+          {/if}
+        </div>
+      {:else}
+        <div class="p-6 text-center text-sm text-zinc-500">
+          {query ? 'No matches' : 'Copy something and it shows up here.'}
+        </div>
+      {/each}
+      {#if drag && drag.target === items.length}
+        <div class="mx-2 h-0.5 rounded bg-sky-400"></div>
+      {/if}
+    </div>
+
+    <!-- preview -->
+    <div class="scrollbar-thin min-w-0 flex-1 overflow-auto p-3">
+      {#if current}
+        {#if current.kind === 'image' && current.imagePath}
+          <img src={convertFileSrc(current.imagePath)} alt="" class="max-w-full rounded border border-zinc-700" />
+        {:else}
+          <pre class="font-mono text-xs leading-relaxed break-all whitespace-pre-wrap text-zinc-200">{current.text}</pre>
+        {/if}
+      {/if}
+    </div>
+  </div>
+
+  <!-- footer -->
+  <div class="flex items-center gap-3 border-t border-zinc-800 px-3 py-1.5 text-[11px] text-zinc-500">
+    {#if notice}
+      <span class={notice.error ? 'text-red-400' : 'text-emerald-400'}>{notice.text}</span>
+    {:else}
+      <span>↵ paste</span><span>⌘↵ copy</span><span>⌘1–9 quick paste</span><span>⌘E edit</span><span>⌘⌫ delete</span>
+      <span class="ml-auto">{formatHotkey(hotkey)}</span>
+    {/if}
+  </div>
+
+  {#if output}
+    <div class="absolute inset-0 z-50 flex items-center justify-center bg-black/60 p-6">
+      <div class="flex max-h-full w-full max-w-2xl flex-col rounded-lg border border-zinc-600 bg-zinc-900 shadow-2xl">
+        <div class="border-b border-zinc-700 px-3 py-2 text-sm">
+          Command output <span class="text-zinc-500">(exit {output.code ?? 'signal'})</span>
+        </div>
+        <pre class="scrollbar-thin min-h-20 flex-1 overflow-auto p-3 font-mono text-xs whitespace-pre-wrap">{output.stdout}{#if output.stderr}<span class="text-red-400">{output.stderr}</span>{/if}</pre>
+        <div class="flex justify-end gap-2 border-t border-zinc-700 px-3 py-2">
+          <button class="btn" onclick={() => (output = null)}>Close</button>
+          <button class="btn bg-sky-600! hover:bg-sky-500!" disabled={!output.stdout.trim()} onclick={saveOutput}>
+            Add output to history
+          </button>
+        </div>
+      </div>
+    </div>
+  {/if}
+</div>
+
+<style>
+  @reference "tailwindcss";
+  .fn {
+    @apply relative flex h-7 w-7 cursor-pointer items-center justify-center rounded-full bg-zinc-200 text-sm text-zinc-900 transition-colors;
+  }
+  .fn.ai {
+    box-shadow: 0 0 0 1.5px var(--ai);
+  }
+  .ai-mark {
+    @apply absolute -top-1 -right-1.5 rounded px-0.5 text-[8px] leading-tight font-bold text-zinc-900;
+    background: var(--ai);
+  }
+  .ai-inline {
+    @apply ml-auto rounded px-1 text-[9px] font-bold text-zinc-900;
+    background: var(--ai);
+  }
+  .mi {
+    @apply flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left hover:bg-sky-700;
+  }
+  .btn {
+    @apply cursor-pointer rounded-md bg-zinc-700 px-3 py-1 text-sm hover:bg-zinc-600 disabled:opacity-40;
+  }
+  .row .hover-menu {
+    display: none;
+  }
+  .row:hover .hover-menu {
+    display: flex;
+  }
+</style>

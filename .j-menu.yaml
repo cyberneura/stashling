@@ -1,0 +1,10 @@
+menu:
+  - title: Tauri dev
+    shell: pnpm tauri dev
+  - title: Rust tests
+    shell: cd src-tauri && cargo test
+  - title: Check (clippy + svelte-check)
+    shell: cd src-tauri && cargo clippy --all-targets -- -D warnings && cd .. && pnpm check
+  - title: Build, notarize and install locally
+    shell: pnpm local-deploy
+    help: Build, sign, notarize and staple the .app, then install it in /Applications.
