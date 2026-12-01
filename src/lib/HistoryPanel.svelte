@@ -12,7 +12,7 @@
   let hasMore = $state(true);
   let busyId = $state<number | null>(null);
   let notice = $state<{ text: string; error: boolean } | null>(null);
-  let menu = $state<{ id: number; kind: 'split' | 'join' | 'command' } | null>(null);
+  let menu = $state<{ id: number; kind: MenuKind; below: boolean } | null>(null);
   let commands = $state<UserCommand[]>([]);
   let output = $state<CommandOutput | null>(null);
   let revolver = $state<string | null>(null);
@@ -26,6 +26,17 @@
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
 
   const current = $derived(items[selected] ?? null);
+
+  type MenuKind = 'split' | 'join' | 'command';
+  /// Rough height of the tallest action menu; used to decide whether it fits above the row.
+  const MENU_SPACE = 150;
+
+  // The list clips its overflow, so a menu above a row near the top would be cut off.
+  function openMenu(e: MouseEvent, item: Item, kind: MenuKind) {
+    const row = (e.currentTarget as HTMLElement).closest('[data-index]');
+    const space = row && listEl ? row.getBoundingClientRect().top - listEl.getBoundingClientRect().top : 0;
+    menu = { id: item.id, kind, below: space < MENU_SPACE };
+  }
 
   function showNotice(text: string, error = false) {
     notice = { text, error };
@@ -399,13 +410,13 @@
               <button class="fn hover:bg-sky-400!" title="Edit (⌘E)" onclick={() => api.openEditor(item.id)}>
                 <i class="bi bi-pencil-square"></i>
               </button>
-              <button class="fn hover:bg-green-400!" title="Run a command with this text" onclick={() => (menu = { id: item.id, kind: 'command' })}>
+              <button class="fn hover:bg-green-400!" title="Run a command with this text" onclick={(e) => openMenu(e, item, 'command')}>
                 <i class="bi bi-terminal"></i>
               </button>
-              <button class="fn hover:bg-violet-400!" title="Split" onclick={() => (menu = { id: item.id, kind: 'split' })}>
+              <button class="fn hover:bg-violet-400!" title="Split" onclick={(e) => openMenu(e, item, 'split')}>
                 <i class="bi bi-scissors"></i>
               </button>
-              <button class="fn hover:bg-teal-400!" title="Join lines" onclick={() => (menu = { id: item.id, kind: 'join' })}>
+              <button class="fn hover:bg-teal-400!" title="Join lines" onclick={(e) => openMenu(e, item, 'join')}>
                 <i class="bi bi-text-paragraph"></i>
               </button>
               <button class="fn hover:bg-amber-400!" title="Revolver: copy line by line with ⌘B / ⌘⇧B" onclick={() => revolve(item)}>
@@ -425,7 +436,7 @@
 
           {#if menu?.id === item.id}
             <div
-              class="absolute right-2 bottom-9 z-30 min-w-52 rounded-lg border border-zinc-600 bg-zinc-800 py-1 text-sm shadow-xl"
+              class="absolute right-2 {menu.below ? 'top-full -mt-1' : 'bottom-9'} z-30 min-w-52 rounded-lg border border-zinc-600 bg-zinc-800 py-1 text-sm shadow-xl"
               onclick={(e) => e.stopPropagation()}
               role="menu"
               tabindex="-1"
