@@ -82,6 +82,12 @@ pnpm local-deploy   # 署名・公証して /Applications へ
 ```
 
 - 動作確認のスクリーンショットは `screencapture -x -o -l <windowid>`。dev のプロセス名は `stashling`
+- 通常ウインドウ (Chat / Tools / Editor / Buffer) は orca computer-use でバックグラウンド操作できる
+  (`--app pid:<pid> --window-id <id>`)。履歴パネル (nonactivating NSPanel) にはバックグラウンドのクリックが届かない。
+  パネルは ⌥⌘V の `osascript keystroke` で開き、キー操作 (↓, ⌘↵ 等) で確かめる
+- CLI の確認は `src-tauri/target/debug/stashling add ...` を直接実行し、DB
+  (`~/Library/Application Support/com.cyberneura.stashling/history.sqlite3`) を `sqlite3` で見る
+- Type (⌨) と ⌘V 貼り付けは前面のアプリにキーを送るので、自動テストしない
 - ⌘V 送出は Accessibility 許可が必要。dev バイナリと /Applications のアプリは別扱いで、それぞれ許可が要る
 
 ## コーディングルール
