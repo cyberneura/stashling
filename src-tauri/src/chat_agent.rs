@@ -206,6 +206,25 @@ fn group_alive(group: u32) -> bool {
     }
 }
 
+/// 先頭のプロセスが終わった後のグループを片付ける。SIGTERM で終わらなければ、猶予の後に強制終了する。
+fn end_group(group: u32) {
+    if !group_alive(group) {
+        return;
+    }
+    #[cfg(unix)]
+    // SAFETY: 自分が起動したプロセスのグループに、終了を促すシグナルを送るだけ。
+    unsafe {
+        libc::kill(-(group as libc::pid_t), libc::SIGTERM);
+    }
+    let deadline = Instant::now() + EXIT_TIMEOUT;
+    while group_alive(group) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
+    }
+    if group_alive(group) {
+        kill_group(group);
+    }
+}
+
 fn kill_group(group: u32) {
     #[cfg(unix)]
     // SAFETY: 自分が起動したプロセスのグループ (`launch` でグループの長にしている) を強制終了する。
@@ -675,7 +694,12 @@ impl Agents {
                 };
                 match process.child.try_wait() {
                     Ok(Some(status)) => {
+                        let group = process.child.id();
                         processes.map.remove(&id);
+                        // 自分で終わった CLI でも、ツールや MCP サーバーをグループに残していることがある。
+                        // 一覧から外すと止める手段が無くなるので、ここで片付けを始める。
+                        processes.reaping.retain(|handle| !handle.is_finished());
+                        processes.reaping.push(thread::spawn(move || end_group(group)));
                         break status.code();
                     }
                     Ok(None) if Instant::now() < deadline => {}
@@ -816,6 +840,30 @@ mod tests {
             thread::sleep(Duration::from_millis(50));
         }
         assert!(!group_alive(group), "the SIGTERM-ignoring member was left running");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn ending_a_group_stops_what_a_cli_left_behind_when_it_exited_on_its_own() {
+        // Arrange: the leader exits at once, leaving a SIGTERM-ignoring background process
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sh -c 'trap \"\" TERM; sleep 30' >/dev/null 2>&1 & exit 0"]);
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let mut child = command.spawn().expect("sh starts");
+        let group = child.id();
+        child.wait().expect("the leader exits");
+        thread::sleep(Duration::from_millis(200));
+        assert!(group_alive(group), "the background process should still be running");
+
+        // Act
+        end_group(group);
+
+        // Assert: killed members can linger as zombies until launchd reaps them
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while group_alive(group) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!group_alive(group), "the left-behind process was not stopped");
     }
 
     #[test]
