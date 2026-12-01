@@ -25,8 +25,11 @@
 
   async function save(close: boolean) {
     try {
-      await api.updateItemText(id, text);
-      original = text;
+      // Typing may continue while the save is in flight; only what was sent is saved.
+      const submitted = text;
+      await api.updateItemText(id, submitted);
+      original = submitted;
+      if (close && text !== submitted) return;
       if (close) await getCurrentWindow().close();
     } catch (e) {
       error = errorText(e);

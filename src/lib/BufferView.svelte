@@ -36,15 +36,19 @@
 
   async function persist(force = false): Promise<boolean> {
     try {
-      const r = await api.bufferSave(saved, text, force || overwriteNext);
+      const submitted = text;
+      const r = await api.bufferSave(saved, submitted, force || overwriteNext);
       overwriteNext = false;
       if (r.status === 'conflict') {
         overwriteNext = true;
         flash('The buffer changed outside this window. Save again to overwrite it.', true);
         return false;
       }
-      // Copies that arrived while editing come back appended to the edit.
-      text = saved = r.text;
+      // r.text is the submitted edit plus copies that arrived meanwhile. Keep
+      // anything typed while the save was in flight, with those copies after it.
+      const arrived = r.text.slice(submitted.length);
+      saved = r.text;
+      text = text === submitted ? r.text : text + arrived;
       flash('Saved');
       return true;
     } catch (e) {
