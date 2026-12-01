@@ -135,7 +135,7 @@ Commands run with `/bin/zsh -lc`, time out after 60 seconds, and their output ca
 
 ## Development
 
-Requirements: macOS, Rust, Node.js 22.12+, pnpm.
+Requirements: macOS 13+, Rust, Node.js 22.12+, pnpm.
 
 ```sh
 git submodule update --init

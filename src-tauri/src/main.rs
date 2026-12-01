@@ -8,6 +8,8 @@ mod inbox;
 mod config;
 mod keytype;
 #[cfg(target_os = "macos")]
+mod login_item;
+#[cfg(target_os = "macos")]
 mod panel;
 #[cfg(target_os = "macos")]
 mod pasteboard;
@@ -25,7 +27,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use store::{Item, NewContent, Store};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::TrayIconBuilder;
+use tauri::tray::{TrayIconBuilder, TrayIconEvent};
 use tauri::{
     AppHandle, Emitter, LogicalPosition, Manager, State, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent, Wry,
@@ -78,6 +80,7 @@ struct AppState {
 
 struct TrayItems {
     buffer: CheckMenuItem<Wry>,
+    login: CheckMenuItem<Wry>,
     revolver_stop: MenuItem<Wry>,
     typing_stop: MenuItem<Wry>,
 }
@@ -466,12 +469,36 @@ fn finish_paste(app: &AppHandle, state: &AppState, count: isize, paste: bool) ->
         });
     }
     let target = state.paste_target_pid.load(Ordering::SeqCst);
+    let app = app.clone();
     std::thread::spawn(move || {
         // Give the window server time to return key focus to the previous app.
         std::thread::sleep(Duration::from_millis(120));
+        // Fallback for when the panel could not be made non-activating (see
+        // panel::convert) and a click activated Stashling: hand activation back,
+        // or the ⌘V would land in Stashling.
+        if pasteboard::frontmost_pid() == std::process::id() as i32 && target > 0 {
+            eprintln!("stashling: Stashling was frontmost; activating pid {target}");
+            let _ = app.run_on_main_thread(move || {
+                // The user may have switched apps since the check above.
+                if pasteboard::frontmost_pid() == std::process::id() as i32 {
+                    pasteboard::activate_pid(target);
+                }
+            });
+            for _ in 0..20 {
+                std::thread::sleep(Duration::from_millis(25));
+                if pasteboard::frontmost_pid() == target {
+                    // Key focus follows activation a little later.
+                    std::thread::sleep(Duration::from_millis(50));
+                    break;
+                }
+            }
+        }
         // A ⌘V into a different app, or of different content, could leak the item.
-        if pasteboard::frontmost_pid() != target || pasteboard::change_count() != count {
-            eprintln!("stashling: paste skipped: target app or clipboard changed");
+        let (front, now) = (pasteboard::frontmost_pid(), pasteboard::change_count());
+        if front != target || now != count {
+            eprintln!(
+                "stashling: paste skipped: frontmost pid {front} (expected {target}), clipboard change count {now} (expected {count})"
+            );
             return;
         }
         if let Err(e) = pasteboard::send_cmd_v() {
@@ -1279,6 +1306,22 @@ fn on_shortcut(app: &AppHandle, shortcut: Shortcut) {
     }
 }
 
+/// A modal alert from a menu bar action, where no window is open to show a notice.
+fn show_dialog(message: &str) {
+    eprintln!("stashling: {message}");
+    let _ = std::process::Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg("on run argv\ndisplay dialog (item 1 of argv) buttons {\"OK\"} default button 1 with title \"Stashling\"\nend run")
+        .arg(message)
+        .spawn();
+}
+
+fn sync_login_check(app: &AppHandle) {
+    if let Some(items) = app.try_state::<TrayItems>() {
+        let _ = items.login.set_checked(login_item::is_enabled());
+    }
+}
+
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let state = app.state::<AppState>();
     let show = MenuItem::with_id(app, "show", "Show History", true, None::<&str>)?;
@@ -1296,6 +1339,14 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let config_open = MenuItem::with_id(app, "config_open", "Edit Config…", true, None::<&str>)?;
     let cli_install = MenuItem::with_id(app, "cli_install", "Install Command Line Tool…", true, None::<&str>)?;
     let config_reload = MenuItem::with_id(app, "config_reload", "Reload Config", true, None::<&str>)?;
+    let login = CheckMenuItem::with_id(
+        app,
+        "login_toggle",
+        "Launch at Login",
+        true,
+        login_item::is_enabled(),
+        None::<&str>,
+    )?;
     let accessibility = MenuItem::with_id(
         app,
         "accessibility",
@@ -1318,6 +1369,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             &config_open,
             &cli_install,
             &config_reload,
+            &login,
             &accessibility,
             &sep()?,
             &quit,
@@ -1325,6 +1377,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     )?;
     app.manage(TrayItems {
         buffer: buffer.clone(),
+        login: login.clone(),
         revolver_stop: revolver_stop.clone(),
         typing_stop: typing_stop.clone(),
     });
@@ -1333,8 +1386,28 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .icon(tauri::include_image!("icons/tray-template.png"))
         .icon_as_template(true)
         .menu(&menu)
+        // The user can change Login Items in System Settings at any time; refresh the
+        // check when the pointer reaches the icon, before the menu opens.
+        .on_tray_icon_event(|tray, event| {
+            if let TrayIconEvent::Enter { .. } = event {
+                sync_login_check(tray.app_handle());
+            }
+        })
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show_panel(app),
+            "login_toggle" => {
+                // Registered but turned off in System Settings: only the user can allow
+                // it there, and unregistering here would not help.
+                if login_item::requires_approval() {
+                    login_item::open_login_items_settings();
+                } else if let Err(e) = login_item::set_enabled(!login_item::is_enabled()) {
+                    show_dialog(&format!("Could not change Launch at Login: {e}"));
+                } else if login_item::requires_approval() {
+                    login_item::open_login_items_settings();
+                }
+                // The menu toggles the check on click; show what the OS actually has.
+                sync_login_check(app);
+            }
             "buffer_toggle" => {
                 let on = !app.state::<AppState>().buffer_enabled.load(Ordering::SeqCst);
                 set_buffer_enabled(app, on);
@@ -1354,11 +1427,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                         Ok(m) => m,
                         Err(e) => format!("Could not install the command line tool: {e}"),
                     };
-                    let _ = std::process::Command::new("/usr/bin/osascript")
-                        .arg("-e")
-                        .arg("on run argv\ndisplay dialog (item 1 of argv) buttons {\"OK\"} default button 1 with title \"Stashling\"\nend run")
-                        .arg(message)
-                        .spawn();
+                    show_dialog(&message);
                     let _ = app;
                 });
             }
