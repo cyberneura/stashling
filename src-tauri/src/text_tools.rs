@@ -131,10 +131,17 @@ pub fn reflow(text: &str) -> String {
 /// Returns None when `current` no longer starts with `base` (rewritten elsewhere).
 pub fn merge_appended(base: &str, edited: &str, current: &str) -> Option<String> {
     let arrived = current.strip_prefix(base)?;
-    let arrived = arrived.strip_prefix('\n').unwrap_or(arrived);
     if arrived.is_empty() {
         return Some(edited.to_string());
     }
+    // The appender inserts a separating newline only after text that does not
+    // already end with one; any other leading newline belongs to the copy.
+    let separated = !base.is_empty() && !base.ends_with('\n');
+    let arrived = if separated {
+        arrived.strip_prefix('\n').unwrap_or(arrived)
+    } else {
+        arrived
+    };
     if edited.is_empty() || edited.ends_with('\n') {
         Some(format!("{edited}{arrived}"))
     } else {
@@ -259,6 +266,14 @@ mod tests {
     fn merge_appended_without_new_copies_returns_edit() {
         assert_eq!(merge_appended("a", "x", "a").as_deref(), Some("x"));
         assert_eq!(merge_appended("", "", "c").as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn merge_appended_keeps_leading_newline_of_a_copy() {
+        // Arrange: base ends with a newline, so the copy "\nb" was appended as is
+        let merged = merge_appended("a\n", "edited\n", "a\n\nb");
+        // Assert
+        assert_eq!(merged.as_deref(), Some("edited\n\nb"));
     }
 
     #[test]
