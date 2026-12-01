@@ -31,22 +31,20 @@
   });
 
   /** Returns true when the text on screen is now saved. */
-  async function persist(): Promise<boolean> {
+  // Set after a conflict: the next save overwrites, as the message says.
+  let overwriteNext = false;
+
+  async function persist(force = false): Promise<boolean> {
     try {
-      const current = (await api.bufferGet()).text;
-      if (current !== saved) {
-        if (!current.startsWith(saved)) {
-          // Someone else rewrote the buffer; overwriting it silently would lose that change.
-          saved = current;
-          flash('The buffer changed outside this window. Save again to overwrite it.', true);
-          return false;
-        }
-        // Copies that arrived while editing are kept at the end.
-        const arrived = current.slice(saved.length).replace(/^\n/, '');
-        if (arrived) text = text && !text.endsWith('\n') ? `${text}\n${arrived}` : text + arrived;
+      const r = await api.bufferSave(saved, text, force || overwriteNext);
+      overwriteNext = false;
+      if (r.status === 'conflict') {
+        overwriteNext = true;
+        flash('The buffer changed outside this window. Save again to overwrite it.', true);
+        return false;
       }
-      await api.bufferSet(text);
-      saved = text;
+      // Copies that arrived while editing come back appended to the edit.
+      text = saved = r.text;
       flash('Saved');
       return true;
     } catch (e) {
@@ -82,7 +80,7 @@
 
   async function clear() {
     text = '';
-    await persist();
+    await persist(true);
   }
 
   function onKeydown(e: KeyboardEvent) {
@@ -122,7 +120,7 @@
       <span>{text ? text.split('\n').length : 0} lines{dirty ? ' · modified' : ''}</span>
     {/if}
     <span class="ml-auto">⌘S save</span>
-    <button class="btn bg-sky-600! hover:bg-sky-500!" disabled={!dirty} onclick={persist}>Save</button>
+    <button class="btn bg-sky-600! hover:bg-sky-500!" disabled={!dirty} onclick={() => persist()}>Save</button>
   </div>
 </div>
 

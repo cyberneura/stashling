@@ -16,6 +16,7 @@ export type UserCommand = { name: string; command: string };
 export type CommandOutput = { stdout: string; stderr: string; code: number | null };
 export type PasteOutcome = { pasted: boolean; notice: string | null };
 export type BufferState = { text: string; enabled: boolean };
+export type BufferSave = { status: 'saved'; text: string } | { status: 'conflict'; current: string };
 export type AppInfo = { hotkey: string; accessibility: boolean; version: string };
 
 export const api = {
@@ -41,7 +42,8 @@ export const api = {
   openBuffer: () => invoke<void>('open_buffer'),
   closePanel: () => invoke<void>('close_panel'),
   bufferGet: () => invoke<BufferState>('buffer_get'),
-  bufferSet: (text: string) => invoke<void>('buffer_set', { text }),
+  bufferSave: (base: string, text: string, force: boolean) =>
+    invoke<BufferSave>('buffer_save', { base, text, force }),
   bufferSetEnabled: (enabled: boolean) => invoke<void>('buffer_set_enabled', { enabled }),
   bufferExport: (defaultName: string) => invoke<string | null>('buffer_export', { defaultName }),
   bufferCopy: () => invoke<void>('buffer_copy'),

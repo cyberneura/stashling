@@ -127,6 +127,21 @@ pub fn reflow(text: &str) -> String {
     collapsed.join("\n")
 }
 
+/// Merges an edit of `base` with copies appended to the buffer since then.
+/// Returns None when `current` no longer starts with `base` (rewritten elsewhere).
+pub fn merge_appended(base: &str, edited: &str, current: &str) -> Option<String> {
+    let arrived = current.strip_prefix(base)?;
+    let arrived = arrived.strip_prefix('\n').unwrap_or(arrived);
+    if arrived.is_empty() {
+        return Some(edited.to_string());
+    }
+    if edited.is_empty() || edited.ends_with('\n') {
+        Some(format!("{edited}{arrived}"))
+    } else {
+        Some(format!("{edited}\n{arrived}"))
+    }
+}
+
 /// Rough check used to pick translation direction: true when the text
 /// contains a meaningful share of Japanese characters.
 pub fn looks_japanese(text: &str) -> bool {
@@ -226,6 +241,29 @@ mod tests {
         let result = reflow(input);
         // Assert
         assert_eq!(result, "a\n\nb");
+    }
+
+    #[test]
+    fn merge_appended_keeps_copies_that_arrived_while_editing() {
+        // Arrange: the user deleted line "b" while "c" was appended
+        let base = "a\nb";
+        let edited = "a";
+        let current = "a\nb\nc";
+        // Act
+        let merged = merge_appended(base, edited, current);
+        // Assert
+        assert_eq!(merged.as_deref(), Some("a\nc"));
+    }
+
+    #[test]
+    fn merge_appended_without_new_copies_returns_edit() {
+        assert_eq!(merge_appended("a", "x", "a").as_deref(), Some("x"));
+        assert_eq!(merge_appended("", "", "c").as_deref(), Some("c"));
+    }
+
+    #[test]
+    fn merge_appended_refuses_when_buffer_was_rewritten() {
+        assert_eq!(merge_appended("a\nb", "a", "z\nc"), None);
     }
 
     #[test]

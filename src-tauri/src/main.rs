@@ -229,20 +229,51 @@ fn buffer_get(state: State<'_, AppState>) -> BufferState {
     }
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase", tag = "status")]
+enum BufferSave {
+    /// Saved; `text` is what was stored (edits plus copies that arrived meanwhile).
+    Saved { text: String },
+    /// The buffer was rewritten elsewhere since `base`; nothing was stored.
+    Conflict { current: String },
+}
+
+/// Saves `text`, an edit of `base`. Copies appended since `base` are kept at the
+/// end. The check and the write happen under the buffer lock so a copy that
+/// arrives in between cannot be lost. `force` overwrites whatever is there.
 #[tauri::command]
-fn buffer_set(app: AppHandle, state: State<'_, AppState>, text: String) -> CmdResult<()> {
-    {
+fn buffer_save(
+    app: AppHandle,
+    state: State<'_, AppState>,
+    base: String,
+    text: String,
+    force: bool,
+) -> CmdResult<BufferSave> {
+    let result = {
         let mut buf = state.buffer.lock().unwrap();
-        state
-            .store
-            .lock()
-            .unwrap()
-            .kv_set(KV_BUFFER, &text)
-            .map_err(err)?;
-        *buf = text;
-    }
+        let merged = if force {
+            Some(text)
+        } else {
+            text_tools::merge_appended(&base, &text, &buf)
+        };
+        match merged {
+            Some(merged) => {
+                state
+                    .store
+                    .lock()
+                    .unwrap()
+                    .kv_set(KV_BUFFER, &merged)
+                    .map_err(err)?;
+                *buf = merged.clone();
+                BufferSave::Saved { text: merged }
+            }
+            None => BufferSave::Conflict {
+                current: buf.clone(),
+            },
+        }
+    };
     let _ = app.emit(EVENT_BUFFER_CHANGED, ());
-    Ok(())
+    Ok(result)
 }
 
 #[tauri::command]
@@ -381,7 +412,8 @@ fn update_item_text(app: AppHandle, state: State<'_, AppState>, id: i64, text: S
         .lock()
         .unwrap()
         .update_text(id, &text)
-        .map_err(err)?;
+        .map_err(err)?
+        .ok_or("This item was deleted from the history. Copy the text to keep it.")?;
     let _ = app.emit(EVENT_HISTORY_CHANGED, ());
     Ok(())
 }
@@ -1004,7 +1036,7 @@ fn main() {
             open_buffer,
             close_panel,
             buffer_get,
-            buffer_set,
+            buffer_save,
             buffer_set_enabled,
             buffer_export,
             buffer_copy,
