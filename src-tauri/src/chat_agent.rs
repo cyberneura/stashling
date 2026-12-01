@@ -171,13 +171,19 @@ fn wait_exit(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
 /// SIGKILL では、Claude Code が実行中のツールのコマンドを止められず、そのコマンドが残る。
 /// アプリの終了がこの関数を待つので、どの待ちにも上限を付ける。
 fn reap(mut child: Child) {
-    if wait_exit(&mut child, EXIT_TIMEOUT).is_some() {
-        return;
+    let group = child.id();
+    let deadline = Instant::now() + EXIT_TIMEOUT;
+    let leader_exited = wait_exit(&mut child, EXIT_TIMEOUT).is_some();
+    // 先頭のプロセス (CLI) が終わっても、SIGTERM を無視するツールや MCP サーバーがグループに残ることがある。
+    // 猶予の間に消えなければ、グループごと強制終了する。
+    while group_alive(group) && Instant::now() < deadline {
+        thread::sleep(Duration::from_millis(50));
     }
-    #[cfg(unix)]
-    // SAFETY: send_sigterm と同じ。グループ全体を強制終了する。
-    unsafe {
-        libc::kill(-(child.id() as libc::pid_t), libc::SIGKILL);
+    if group_alive(group) {
+        kill_group(group);
+    }
+    if leader_exited {
+        return;
     }
     let _ = child.kill();
     if wait_exit(&mut child, EXIT_TIMEOUT).is_some() {
@@ -186,6 +192,28 @@ fn reap(mut child: Child) {
     thread::spawn(move || {
         let _ = child.wait();
     });
+}
+
+/// プロセスグループにまだプロセスがいるか。
+fn group_alive(group: u32) -> bool {
+    #[cfg(unix)]
+    // SAFETY: シグナル 0 は届くかを確かめるだけで、何も送らない。
+    return unsafe { libc::kill(-(group as libc::pid_t), 0) } == 0;
+    #[cfg(not(unix))]
+    {
+        let _ = group;
+        false
+    }
+}
+
+fn kill_group(group: u32) {
+    #[cfg(unix)]
+    // SAFETY: 自分が起動したプロセスのグループ (`launch` でグループの長にしている) を強制終了する。
+    unsafe {
+        libc::kill(-(group as libc::pid_t), libc::SIGKILL);
+    }
+    #[cfg(not(unix))]
+    let _ = group;
 }
 
 /// 一覧から外したプロセスを終わらせる。終了は、呼び出し元を待たせないように別のスレッドで待つ。
@@ -765,6 +793,29 @@ mod tests {
         assert!(arguments.windows(2).any(|pair| pair == ["--model", "claude-sonnet-5-5"]));
         assert!(!default_model.iter().any(|argument| argument == "--model"));
         assert!(!arguments.iter().any(|argument| argument.contains("dangerously")));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn terminating_kills_group_members_that_ignore_sigterm_after_the_leader_exits() {
+        // Arrange: the leader exits on SIGTERM; its child ignores SIGTERM (and passes that to sleep)
+        let mut command = Command::new("/bin/sh");
+        command.args(["-c", "sh -c 'trap \"\" TERM; sleep 30' & wait"]);
+        std::os::unix::process::CommandExt::process_group(&mut command, 0);
+        let child = command.spawn().expect("sh starts");
+        let group = child.id();
+        thread::sleep(Duration::from_millis(300));
+
+        // Act
+        send_sigterm(&child);
+        reap(child);
+
+        // Assert: killed members can linger as zombies until launchd reaps them
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while group_alive(group) && Instant::now() < deadline {
+            thread::sleep(Duration::from_millis(50));
+        }
+        assert!(!group_alive(group), "the SIGTERM-ignoring member was left running");
     }
 
     #[test]
