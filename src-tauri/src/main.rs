@@ -7,6 +7,7 @@ mod cli_install;
 mod inbox;
 mod config;
 mod keytype;
+mod licenses;
 #[cfg(target_os = "macos")]
 mod login_item;
 #[cfg(target_os = "macos")]
@@ -1354,6 +1355,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         true,
         None::<&str>,
     )?;
+    let licenses = MenuItem::with_id(app, "licenses", "Third-Party Licenses…", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Stashling", true, None::<&str>)?;
     let sep = || PredefinedMenuItem::separator(app);
     let menu = Menu::with_items(
@@ -1372,6 +1374,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             &login,
             &accessibility,
             &sep()?,
+            &licenses,
             &quit,
         ],
     )?;
@@ -1449,6 +1452,13 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                         .spawn();
                 }
             }
+            "licenses" => open_aux_window(
+                app,
+                "licenses".into(),
+                "/licenses".into(),
+                "Third-Party Licenses".into(),
+                (680.0, 600.0),
+            ),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -1480,6 +1490,7 @@ fn main() -> std::process::ExitCode {
         )
         .plugin(tauri_plugin_dialog::init())
         .invoke_handler(tauri::generate_handler![
+            licenses::third_party_notices,
             list_items,
             get_item,
             paste_item,

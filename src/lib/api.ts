@@ -51,6 +51,7 @@ export const api = {
   openBuffer: () => invoke<void>('open_buffer'),
   closePanel: () => invoke<void>('close_panel'),
   bufferGet: () => invoke<BufferState>('buffer_get'),
+  thirdPartyNotices: () => invoke<string>('third_party_notices'),
   bufferSave: (base: string, text: string, force: boolean) =>
     invoke<BufferSave>('buffer_save', { base, text, force }),
   bufferSetEnabled: (enabled: boolean) => invoke<void>('buffer_set_enabled', { enabled }),

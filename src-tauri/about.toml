@@ -1,0 +1,31 @@
+# cargo-about configuration, read by scripts/generate-third-party-notices.sh.
+# Only crates that end up in the distributed app: build- and test-only dependencies and crates for
+# targets that are not distributed (only macOS is) are left out.
+accepted = [
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "Zlib",
+    "Unicode-3.0",
+    "Unlicense",
+    "0BSD",
+    "MIT-0",
+    "CC0-1.0",
+    "BSL-1.0",
+    "MPL-2.0",
+    # webpki-roots (the Mozilla root certificates reqwest's rustls-tls trusts). A permissive data
+    # license whose only condition is passing the text on.
+    "CDLA-Permissive-2.0",
+]
+ignore-build-dependencies = true
+ignore-dev-dependencies = true
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+workarounds = ["ring", "rustls"]
+
+# Keeps stashling itself (publish = false) out of the list. It would also drop vendored path or git
+# dependencies; the generator refuses to run if one appears.
+[private]
+ignore = true

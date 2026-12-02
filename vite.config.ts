@@ -10,6 +10,9 @@ export default defineConfig({
     },
   },
   clearScreen: false,
+  // Without dynamic imports the polyfill does nothing, and leaving it out keeps vite's own code out
+  // of the bundle (and out of THIRD-PARTY-NOTICES.txt).
+  build: { modulePreload: { polyfill: false } },
   server: {
     // Must match devUrl in tauri.conf.json.
     port: 1441,

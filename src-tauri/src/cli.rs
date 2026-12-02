@@ -4,7 +4,7 @@
 //! was copied, passwords included, and agents should not be able to dump it.
 
 use crate::inbox::{self, Action, Entry, Request};
-use std::io::{IsTerminal, Read};
+use std::io::{IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
@@ -21,6 +21,8 @@ Usage:
   stashling palette [--json] [--input FILE] [TEXT ...]
       Open the Palette: one copy button per entry (same inputs as revolver).
   stashling --help | --version
+  stashling --license
+      Print Stashling's license and the licenses of the libraries it bundles.
 
 --json reads a JSON array of strings or of {\"label\": ..., \"text\": ...} objects.
 The app picks the request up within a second; if it is not running, when it starts.
@@ -29,6 +31,23 @@ The app picks the request up within a second; if it is not running, when it star
 /// Data directory of the app (Tauri's app_data_dir for this identifier).
 pub fn data_dir() -> Option<PathBuf> {
     std::env::home_dir().map(|h| h.join("Library/Application Support/com.cyberneura.stashling"))
+}
+
+/// Writes the license text to stdout. `print!` would panic on a closed pipe; a reader that
+/// stops early (`| head`) is not an error.
+fn print_license() -> ExitCode {
+    let mut out = std::io::stdout().lock();
+    match out
+        .write_all(crate::licenses::text().as_bytes())
+        .and_then(|()| out.flush())
+    {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) if e.kind() == std::io::ErrorKind::BrokenPipe => ExitCode::SUCCESS,
+        Err(e) => {
+            eprintln!("stashling: {e}");
+            ExitCode::FAILURE
+        }
+    }
 }
 
 /// Handles the command line. None means "no command: start the app".
@@ -43,6 +62,7 @@ pub fn run(args: &[String]) -> Option<ExitCode> {
             println!("stashling {}", env!("CARGO_PKG_VERSION"));
             return Some(ExitCode::SUCCESS);
         }
+        "--license" => return Some(print_license()),
         "add" => parse(Action::Add, &args[1..]),
         "revolver" => parse(Action::Revolver, &args[1..]),
         "palette" => parse(Action::Palette, &args[1..]),

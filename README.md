@@ -3,6 +3,16 @@
 A clipboard history app that lives in the macOS menu bar.
 Press **⌥⌘V** to open the history, then click an item (or press ↵) to paste it into the app you were using.
 
+## Install
+
+```sh
+brew install --cask cyberneura/tap/stashling
+```
+
+Or download `Stashling_<version>_universal.dmg` (Apple Silicon + Intel) from the
+[Releases page](https://github.com/cyberneura/stashling/releases/latest). It is signed with a Developer ID
+certificate and notarized by Apple. Requires macOS 13 or later.
+
 ## Features
 
 - Text and image history, stored locally (SQLite in `~/Library/Application Support/com.cyberneura.stashling/`).
@@ -150,6 +160,41 @@ pnpm local-deploy                  # build, sign, notarize and install to /Appli
 The development binary and the installed app are different programs for macOS, so each needs its own
 Accessibility permission.
 
+## Release
+
+Releases are built on GitHub Actions (`.github/workflows/release.yml`) and published as a GitHub Release.
+A push to `main` releases the version in `src-tauri/Cargo.toml` (which `package.json` must match) if it is not
+published yet and is newer than the latest release; otherwise nothing happens. So bumping the version in a pull
+request and merging it releases it, and so does:
+
+```sh
+pnpm release          # 0.7.0 -> 0.7.1 (patch)
+pnpm release minor    # 0.7.0 -> 0.8.0
+```
+
+The script needs a clean `main` in sync with `origin/main`. It bumps the version, pushes the commit, follows the
+run that push started, and checks that the Release was published. The workflow tests, builds a universal dmg
+(the app and the dmg are Developer ID signed, notarized and stapled) into a draft Release, and publishes it only
+when everything succeeded; a missing signing secret fails the build up front. The cask in
+[cyberneura/homebrew-tap](https://github.com/cyberneura/homebrew-tap) follows the latest Release on its own (the
+tap checks every hour).
+
 ## License
 
-MIT
+MIT. See [LICENSE](LICENSE).
+
+## Third-party licenses
+
+[`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt) lists the licenses of the libraries bundled into the app:
+the Rust crates compiled into the macOS binary, SQLite (built from source by `rusqlite`), and what vite bundles
+into the web view (`dependencies` in `package.json`, the Svelte runtime, Tailwind CSS, Bootstrap Icons and the
+chat engine submodule). It is compiled into the app and shown by "Third-Party Licenses…" in the menu bar menu
+and by `stashling --license`. Regenerate it after adding or updating a dependency:
+
+```sh
+cargo install cargo-about --version 0.9.2 --locked --features cli   # once
+pnpm notices
+```
+
+The Rust tests fail if a direct dependency is missing from it or a listed version is not in the lock files, and
+CI regenerates it and fails if it differs.
