@@ -1,14 +1,17 @@
 {
   "name": "stashling",
-  "version": "0.6.0",
+  "version": "0.7.0",
   "private": true,
+  "license": "MIT",
   "type": "module",
   "scripts": {
     "dev": "vite",
     "build": "vite build",
     "check": "svelte-check --tsconfig ./tsconfig.json",
     "tauri": "tauri",
-    "local-deploy": "./scripts/local-deploy.sh"
+    "local-deploy": "./scripts/local-deploy.sh",
+    "release": "bash scripts/release.sh",
+    "notices": "bash scripts/generate-third-party-notices.sh"
   },
   "dependencies": {
     "@tauri-apps/api": "^2.12.5",

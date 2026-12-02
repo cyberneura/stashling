@@ -32,6 +32,7 @@ src-tauri/src/
   inbox.rs                CLI → アプリの受け渡し (アプリデータの inbox/ に JSON を置き、監視ループが拾って消す)
   cli_install.rs          /usr/local/bin/stashling へのリンク作成 (queryfolio の移植)
   login_item.rs           メニューバーの「Launch at Login」(SMAppService。状態は OS 側が持ち、アプリは保存しない)
+  licenses.rs             自身の LICENSE と THIRD-PARTY-NOTICES.txt を埋め込み、メニューの Third-Party Licenses… と `--license` で出す
   chat_agent.rs           チャットの AI (Claude Code / Codex / fm) を子プロセスで起動し、標準入出力を chat ウインドウへ中継
 src/lib/chat/             チャット画面 (ChatView / ChatLog / ChatQuestion) と会話の状態 (chat.svelte.ts)
 src/lib/ToolsView.svelte Tools ウインドウ (Revolver / Palette を切り替えて使い回す)
@@ -75,6 +76,15 @@ skills/stashling/         エージェントスキル (~/.claude/skills/stashlin
   起動し、止める時はグループごと止める。作業フォルダーは
   `~/Library/Application Support/com.cyberneura.stashling/chat-workspace` (空) で、書き込みを禁じている
 - クローン後は `git submodule update --init` が必要
+
+## リリース・ライセンス表記
+
+- main の `src-tauri/Cargo.toml` の version (package.json と一致させる) が未リリースなら、push で GitHub Actions が
+  ビルド・署名・公証して Release を公開する (`.github/workflows/release.yml`)。修正 PR でも version を上げてマージする
+- 依存を足す・上げたら `pnpm notices` で THIRD-PARTY-NOTICES.txt を作り直してコミットする (CI が `--check` で検査する)。
+  vite の JS の bundle に新しいパッケージが入ると生成スクリプトが止まるので、`BUNDLED` に足す。
+  CSS やフォントだけを足すパッケージ (bootstrap-icons のような) は検出できないので、手で `BUNDLED` に足す
+- bundled な C ライブラリを持つ `*-sys` crate が増えると生成スクリプトが止まる。ライセンスを確かめて `NATIVE` に足す
 
 ## 開発
 
