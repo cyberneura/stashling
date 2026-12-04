@@ -31,13 +31,102 @@
   );
 
   let searchEl: HTMLInputElement | undefined = $state();
+  let editorEl: HTMLTextAreaElement | undefined = $state();
+  /** Text typed into the preview editor; wins over the list copy until another item is selected. */
+  let draft = $state<{ id: number; text: string } | null>(null);
+  /** Item the editor has focus on. Reloads re-select it by id, since its row can move. */
+  let editingId = $state<number | null>(null);
+  const editing = $derived(editingId !== null);
+  let transforming = $state<string | null>(null);
+  let qr = $state<string | null>(null);
+  let qrCloseEl: HTMLButtonElement | undefined = $state();
+  /** Text not yet stored, per item. A failed save stays here and is retried. */
+  const unsaved = new Map<number, { text: string; seq: number; failed?: boolean }>();
+  let saveTimer: ReturnType<typeof setTimeout> | undefined;
+  let saveChain: Promise<void> = Promise.resolve();
+  let saveFailures = 0;
+  /**
+   * Last typed text per item, with a sequence number. A list fetch can start before an
+   * edit and finish after it; edits newer than the fetch are laid over its rows.
+   */
+  const localEdits = new Map<number, { text: string; seq: number }>();
+  let editSeq = 0;
+  /** Bumped each time the panel opens, so a reply to an older request is dropped. */
+  let panelGen = 0;
   let listEl: HTMLDivElement | undefined = $state();
   let noticeTimer: ReturnType<typeof setTimeout> | undefined;
   let searchTimer: ReturnType<typeof setTimeout> | undefined;
 
   const current = $derived(items[selected] ?? null);
+  const currentId = $derived(current?.id ?? null);
 
-  type MenuKind = 'split' | 'join' | 'command';
+  $effect(() => {
+    if (draft && draft.id !== currentId) {
+      flushSave();
+      draft = null;
+    }
+    // The keyed textarea was replaced, and a removed element fires no blur.
+    if (editingId !== null && editingId !== currentId) editingId = null;
+  });
+
+  function onEditorInput(e: Event) {
+    if (!current) return;
+    const text = (e.currentTarget as HTMLTextAreaElement).value;
+    const id = current.id;
+    const edit = { text, seq: ++editSeq };
+    localEdits.set(id, edit);
+    draft = { id, text };
+    unsaved.set(id, edit);
+    // Coming back to this item before the reload must show what was typed.
+    const row = items.find((i) => i.id === id);
+    if (row) row.text = text;
+    clearTimeout(saveTimer);
+    saveTimer = setTimeout(flushSave, 400);
+  }
+
+  /**
+   * Saves typed text, after any save already in flight. Resolves false when a save
+   * that was pending at the call failed, so the action waiting on it does not run
+   * on the old text. A counter, not a flag: the blur that starts the save and the
+   * click that follows both wait on it, and both must see the failure.
+   */
+  async function flushSave(forIds?: number[]): Promise<boolean> {
+    clearTimeout(saveTimer);
+    const pending = [...unsaved];
+    unsaved.clear();
+    const failuresBefore = saveFailures;
+    if (pending.length > 0) {
+      saveChain = saveChain.then(async () => {
+        for (const [id, edit] of pending) {
+          try {
+            await api.updateItemText(id, edit.text);
+          } catch (e) {
+            saveFailures++;
+            showNotice(errorText(e), true);
+            // Retry later (e.g. the database was locked by another process), unless the
+            // item is gone: then no retry can succeed, and it would block every action.
+            // A newer edit, queued or already saved, must not be overwritten by this one.
+            const exists = await api.getItem(id).then((i) => i !== null, () => true);
+            const latest = localEdits.get(id)?.seq === edit.seq;
+            if (exists && latest && !unsaved.has(id)) unsaved.set(id, { ...edit, failed: true });
+          }
+        }
+      });
+    }
+    await saveChain;
+    // A failure counted before this call can still be waiting for its retry. Only the
+    // items the caller uses count, so one unsavable item does not block the others.
+    const retrying = [...unsaved].some(([id, e]) => e.failed && (!forIds || forIds.includes(id)));
+    return saveFailures === failuresBefore && !retrying;
+  }
+
+  function focusEditor() {
+    if (current?.kind !== 'text' || !editorEl) return;
+    editorEl.focus();
+    editorEl.setSelectionRange(editorEl.value.length, editorEl.value.length);
+  }
+
+  type MenuKind = 'split' | 'command';
   /// Rough height of the tallest action menu; used to decide whether it fits above the row.
   const MENU_SPACE = 150;
 
@@ -58,17 +147,47 @@
   // or an old list are never appended to the current one.
   let loadSeq = 0;
   let loadingMore = false;
+  /** Rows the server returned; differs from items.length when an edited row is kept. */
+  let fetched = 0;
 
-  async function load(reset = true) {
+  /** `keepLoaded` reloads as many rows as are shown, so rows past the first page stay. */
+  async function load(reset = true, keepLoaded = false) {
     if (!reset && loadingMore) return;
     const seq = reset ? ++loadSeq : loadSeq;
     if (!reset) loadingMore = true;
     try {
-      const offset = reset ? 0 : items.length;
-      const page = await api.listItems(query, offset, PAGE);
+      // Edits up to `seenSeq` are saved before the read; later ones, and ones whose
+      // save failed, are laid over it.
+      const seenSeq = editSeq;
+      await flushSave();
+      const offset = reset ? 0 : fetched;
+      const limit = reset && keepLoaded ? Math.max(PAGE, fetched) : PAGE;
+      const page = await api.listItems(query, offset, limit);
       if (seq !== loadSeq) return;
+      fetched = (reset ? 0 : fetched) + page.length;
+      hasMore = page.length === limit;
+      for (const row of page) {
+        const edit = localEdits.get(row.id);
+        if (edit && (edit.seq > seenSeq || unsaved.has(row.id))) row.text = edit.text;
+      }
       if (reset) {
+        // Only a reset prunes: a pending older reset could still apply a read that
+        // predates edits a finished page load has seen saved.
+        for (const [id, edit] of localEdits) {
+          if (edit.seq <= seenSeq && !unsaved.has(id)) localEdits.delete(id);
+        }
+        // Keep the edited item selected by id: a new copy at the top or a search that
+        // no longer matches would otherwise put another item under the typing cursor.
+        const keep = editingId ?? draft?.id ?? null;
+        if (keep !== null && !page.some((i) => i.id === keep)) {
+          // An edit can make the item stop matching the search; keep it while it has focus.
+          const old = items.findIndex((i) => i.id === keep);
+          if (keep === editingId && old >= 0) page.splice(Math.min(old, page.length), 0, items[old]);
+          else editorEl?.blur();
+        }
         items = page;
+        const at = keep === null ? -1 : page.findIndex((i) => i.id === keep);
+        if (at >= 0) selected = at;
         // Only rows on screen stay checked, so a bulk action never touches items
         // the user cannot see (hidden by a search or pushed out by new copies).
         const visible = new Set(page.map((i) => i.id));
@@ -79,7 +198,6 @@
         const seen = new Set(items.map((i) => i.id));
         items = [...items, ...page.filter((i) => !seen.has(i.id))];
       }
-      hasMore = page.length === PAGE;
       if (selected >= items.length) selected = Math.max(0, items.length - 1);
     } catch (e) {
       showNotice(errorText(e), true);
@@ -101,8 +219,13 @@
     refreshStatus();
     api.listCommands().then((c) => (commands = c));
     const unlisten = [
-      listen('history-changed', () => load()),
+      listen('history-changed', () => load(true, true)),
       listen('panel-shown', async () => {
+        panelGen++;
+        editorEl?.blur();
+        await flushSave();
+        draft = null;
+        qr = null;
         query = '';
         selected = 0;
         menu = null;
@@ -121,10 +244,15 @@
     return () => unlisten.forEach((p) => p.then((f) => f()));
   });
 
+  /** Shows a new item at the top, unless that would pull the editor away from its item. */
+  function selectTop() {
+    if (!editing) selected = 0;
+  }
+
   function onQueryInput() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
-      selected = 0;
+      selectTop();
       load();
     }, 120);
   }
@@ -135,10 +263,13 @@
     });
   }
 
-  async function run<T>(id: number, action: () => Promise<T>): Promise<T | undefined> {
+  /** `readsText` false: the action does not use the text, so an unsaved edit does not stop it. */
+  async function run<T>(id: number, action: () => Promise<T>, readsText = true): Promise<T | undefined> {
     busyId = id;
     menu = null;
     try {
+      // Actions read the item from the database, so typed text must be stored first.
+      if (!(await flushSave([id])) && readsText) return undefined;
       return await action();
     } catch (e) {
       showNotice(errorText(e), true);
@@ -154,29 +285,77 @@
   }
 
   async function remove(item: Item) {
-    await run(item.id, () => api.deleteItem(item.id));
+    await run(item.id, () => api.deleteItem(item.id), false);
   }
 
   async function split(item: Item, mode: 'lines' | 'paragraphs') {
     const n = await run(item.id, () => api.splitItem(item.id, mode));
     if (n) {
-      selected = 0;
+      selectTop();
       showNotice(`Split into ${n} items`);
     }
   }
 
-  async function join(item: Item, ai: boolean) {
-    const r = await run(item.id, () => api.joinItem(item.id, ai));
-    if (r) {
-      selected = 0;
-      showNotice(ai ? 'Smart-joined (AI) as a new item' : 'Joined as a new item');
+  async function showQr(item: Item) {
+    const gen = panelGen;
+    const svg = await run(item.id, () => api.qrCodeSvg(item.id));
+    if (svg && gen === panelGen) {
+      qr = svg;
+      await tick();
+      qrCloseEl?.focus();
+    }
+  }
+
+  type Transform = (text: string) => Promise<string>;
+
+  /**
+   * Rewrites the editor's selection (or all of it) in place. execCommand keeps the
+   * change on the textarea's undo stack, so ⌘Z restores the text.
+   */
+  async function transformEditor(name: string, fn: Transform, wholeLines = false) {
+    const el = editorEl;
+    const item = current;
+    if (!el || item?.kind !== 'text' || transforming) return;
+    let start = el.selectionStart;
+    let end = el.selectionEnd;
+    if (start === end) {
+      start = 0;
+      end = el.value.length;
+    } else if (wholeLines) {
+      // A selection of whole lines ends at the start of the next line; leave that line out.
+      if (el.value[end - 1] === '\n') end -= 1;
+      start = el.value.lastIndexOf('\n', start - 1) + 1;
+      const nl = el.value.indexOf('\n', end);
+      end = nl === -1 ? el.value.length : nl;
+    }
+    const before = el.value;
+    transforming = name;
+    try {
+      const out = await fn(before.slice(start, end));
+      // An AI call takes a while; drop the result if the text moved under it.
+      // The keyed textarea is replaced when the selection moves away and back.
+      if (editorEl !== el || current?.id !== item.id || el.value !== before) {
+        showNotice('The text changed while waiting, so the result was not applied.', true);
+        return;
+      }
+      if (out === before.slice(start, end)) return;
+      el.focus();
+      el.setSelectionRange(start, end);
+      if (!document.execCommand('insertText', false, out)) {
+        el.setRangeText(out, start, end, 'select');
+        el.dispatchEvent(new Event('input', { bubbles: true }));
+      }
+    } catch (e) {
+      showNotice(errorText(e), true);
+    } finally {
+      transforming = null;
     }
   }
 
   async function translate(item: Item) {
     const r = await run(item.id, () => api.translateItem(item.id));
     if (r) {
-      selected = 0;
+      selectTop();
       showNotice('Translated as a new item');
     }
   }
@@ -202,8 +381,9 @@
     armedDelete = null;
   }
 
-  async function bulk<T>(action: () => Promise<T>): Promise<T | undefined> {
+  async function bulk<T>(ids: number[], action: () => Promise<T>, readsText = true): Promise<T | undefined> {
     try {
+      if (!(await flushSave(ids)) && readsText) return undefined;
       return await action();
     } catch (e) {
       showNotice(errorText(e), true);
@@ -212,12 +392,15 @@
   }
 
   async function openTools(mode: 'revolver' | 'palette') {
-    const n = await bulk(() => api.openTools(mode, checkedIds));
+    // Taken now: the checks can change while a save is awaited.
+    const ids = checkedIds;
+    const n = await bulk(ids, () => api.openTools(mode, ids));
     if (n) clearChecked();
   }
 
   async function pasteChecked() {
-    const r = await bulk(() => api.pasteItems(checkedIds, true));
+    const ids = checkedIds;
+    const r = await bulk(ids, () => api.pasteItems(ids, true));
     if (!r) return;
     clearChecked();
     if (r.notice) showNotice(r.notice, true);
@@ -231,13 +414,16 @@
       return;
     }
     const ids = armedDelete ?? [];
-    const done = await bulk(() => api.deleteItems(ids).then(() => true));
+    const done = await bulk(ids, () => api.deleteItems(ids).then(() => true), false);
     if (done) clearChecked();
   }
 
   async function runCommand(item: Item, index: number) {
     const r = await run(item.id, () => api.runCommand(item.id, index, commands[index].name));
-    if (r) output = r;
+    if (r) {
+      qr = null;
+      output = r;
+    }
   }
 
   async function saveOutput() {
@@ -247,7 +433,7 @@
     if (!text) return;
     try {
       await api.addText(text);
-      selected = 0;
+      selectTop();
     } catch (e) {
       showNotice(errorText(e), true);
     }
@@ -260,16 +446,29 @@
 
   function onKeydown(e: KeyboardEvent) {
     if (e.isComposing) return;
+    if (qr && e.key === 'Escape') {
+      e.preventDefault();
+      qr = null;
+      return;
+    }
+    if (e.target === editorEl) {
+      if (e.key === 'Escape') {
+        e.preventDefault();
+        flushSave();
+        searchEl?.focus();
+      }
+      return;
+    }
     const item = current;
     if (e.key === 'Escape') {
       e.preventDefault();
       if (output) output = null;
       else if (menu) menu = null;
       else if (checkedIds.length > 0) clearChecked();
-      else api.closePanel();
+      else flushSave().then(() => api.closePanel());
       return;
     }
-    if (output) return;
+    if (output || qr) return;
     // A focused control (menu entry, action button) handles Enter itself.
     const target = e.target as HTMLElement | null;
     if (e.key === 'Enter' && target !== searchEl && target?.closest('button, a, select, textarea, input')) return;
@@ -296,7 +495,7 @@
       remove(item);
     } else if (e.metaKey && e.key.toLowerCase() === 'e' && item?.kind === 'text') {
       e.preventDefault();
-      api.openEditor(item.id);
+      focusEditor();
     }
   }
 
@@ -371,7 +570,7 @@
 
 <div class="relative flex h-screen flex-col overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900/97 shadow-2xl">
   <!-- header -->
-  <div class="flex items-center gap-2 border-b border-zinc-800 px-3 py-2">
+  <div class="flex items-center gap-2 border-b border-zinc-800 px-3 py-2" inert={!!qr}>
     <i class="bi bi-clipboard2-data text-lg text-zinc-400"></i>
     <input
       bind:this={searchEl}
@@ -408,7 +607,7 @@
   </div>
 
   {#if checkedIds.length > 0}
-    <div class="flex items-center gap-1.5 border-b border-zinc-800 bg-sky-950/60 px-3 py-1.5 text-xs">
+    <div class="flex items-center gap-1.5 border-b border-zinc-800 bg-sky-950/60 px-3 py-1.5 text-xs" inert={!!qr}>
       <span class="mr-1 text-sky-200">{checkedIds.length} selected</span>
       <button class="sel" use:tooltip={`Copy them one by one with ${revolverKeys}`} onclick={() => openTools('revolver')}>
         <i class="bi bi-arrow-repeat"></i>Revolver
@@ -426,7 +625,7 @@
     </div>
   {/if}
 
-  <div class="flex min-h-0 flex-1">
+  <div class="flex min-h-0 flex-1" inert={!!qr}>
     <!-- list -->
     <div
       bind:this={listEl}
@@ -443,7 +642,7 @@
           class="row group relative flex min-h-[56px] cursor-pointer items-stretch gap-1 border-b border-zinc-800/70 py-1.5 pr-2 {selected === index ? 'bg-sky-700/60' : 'hover:bg-zinc-800'}"
           class:opacity-40={drag?.id === item.id}
           onclick={() => paste(item)}
-          onmouseenter={() => !drag && (selected = index)}
+          onmouseenter={() => !drag && !editing && (selected = index)}
           role="button"
           tabindex="-1"
           onkeydown={() => {}}
@@ -497,17 +696,14 @@
           <!-- hover actions -->
           <div class="hover-menu absolute right-2 bottom-1.5 z-10 gap-1.5" onclick={(e) => e.stopPropagation()} role="presentation">
             {#if item.kind === 'text'}
-              <button class="fn hover:bg-sky-400!" use:tooltip={"Edit (⌘E)"} aria-label="Edit (⌘E)" onclick={() => api.openEditor(item.id)}>
-                <i class="bi bi-pencil-square"></i>
-              </button>
               <button class="fn hover:bg-green-400!" use:tooltip={"Run a command with this text"} aria-label="Run a command with this text" onclick={(e) => openMenu(e, item, 'command')}>
                 <i class="bi bi-terminal"></i>
               </button>
               <button class="fn hover:bg-violet-400!" use:tooltip={"Split"} aria-label="Split" onclick={(e) => openMenu(e, item, 'split')}>
                 <i class="bi bi-scissors"></i>
               </button>
-              <button class="fn hover:bg-teal-400!" use:tooltip={"Join lines"} aria-label="Join lines" onclick={(e) => openMenu(e, item, 'join')}>
-                <i class="bi bi-text-paragraph"></i>
+              <button class="fn hover:bg-teal-400!" use:tooltip={"Create 2D Code"} aria-label="Create 2D Code" onclick={() => showQr(item)}>
+                <i class="bi bi-qr-code"></i>
               </button>
               {#if isTypeable(item.text)}
                 <button class="fn hover:bg-orange-300!" use:tooltip={"Type it key by key after a countdown (for VNC, password prompts)"} aria-label="Type it key by key after a countdown" onclick={() => typeIt(item)}>
@@ -537,11 +733,6 @@
               {#if menu?.kind === 'split'}
                 <button class="mi" onclick={() => split(item, 'lines')}><i class="bi bi-list"></i>Split by line</button>
                 <button class="mi" onclick={() => split(item, 'paragraphs')}><i class="bi bi-paragraph"></i>Split by blank line</button>
-              {:else if menu?.kind === 'join'}
-                <button class="mi" onclick={() => join(item, false)}><i class="bi bi-text-paragraph"></i>Join wrapped lines (local)</button>
-                <button class="mi" onclick={() => join(item, true)}>
-                  <i class="bi bi-stars" style="color: var(--ai)"></i>Smart join<span class="ai-inline">AI</span>
-                </button>
               {:else}
                 {#each commands as cmd, ci}
                   <button class="mi" use:tooltip={cmd.command} onclick={() => runCommand(item, ci)}>
@@ -571,15 +762,48 @@
     </div>
 
     <!-- preview -->
-    <div class="scrollbar-thin min-w-0 flex-1 overflow-auto p-3">
-      {#if current}
-        {#if current.kind === 'image' && current.imagePath}
-          <img src={convertFileSrc(current.imagePath)} alt="" class="max-w-full rounded border border-zinc-700" />
-        {:else}
-          <pre class="font-mono text-xs leading-relaxed break-all whitespace-pre-wrap text-zinc-200">{current.text}</pre>
-        {/if}
-      {/if}
-    </div>
+    {#if current?.kind === 'image' && current.imagePath}
+      <div class="scrollbar-thin min-w-0 flex-1 overflow-auto p-3">
+        <img src={convertFileSrc(current.imagePath)} alt="" class="max-w-full rounded border border-zinc-700" />
+      </div>
+    {:else if current}
+      <div class="flex min-w-0 flex-1 flex-col">
+      <!-- mousedown would blur the editor; keeping focus keeps the selection the tools act on -->
+      <div class="flex items-center gap-1 border-b border-zinc-800 px-2 py-1 text-xs" role="toolbar" tabindex="-1" onmousedown={(e) => e.preventDefault()}>
+        <button class="tb" disabled={!!transforming} use:tooltip={"Remove the indent shared by the lines (selection or all)"} onclick={() => transformEditor('unindent', api.unindentText, true)}>
+          <i class="bi bi-text-indent-right"></i>Unindent
+        </button>
+        <button class="tb" disabled={!!transforming} use:tooltip={"Join wrapped lines into paragraphs (selection or all)"} onclick={() => transformEditor('join', api.reflowText)}>
+          <i class="bi bi-text-paragraph"></i>Join lines
+        </button>
+        <button class="tb" disabled={!!transforming} use:tooltip={"Join lines, then let AI fix the result (sends the text to the AI provider)"} onclick={() => transformEditor('smart', api.smartJoinText)}>
+          {#if transforming === 'smart'}
+            <span class="h-3 w-3 animate-spin rounded-full border-2 border-white/30 border-t-white"></span>
+          {:else}
+            <i class="bi bi-stars" style="color: var(--ai)"></i>
+          {/if}
+          Smart join<span class="ai-inline ml-1!">AI</span>
+        </button>
+      </div>
+      {#key current.id}
+      <textarea
+        bind:this={editorEl}
+        value={draft?.id === current.id ? draft.text : (current.text ?? '')}
+        oninput={onEditorInput}
+        onfocus={() => (editingId = current.id)}
+        onblur={() => {
+          editingId = null;
+          flushSave();
+        }}
+        class="scrollbar-thin min-w-0 flex-1 resize-none bg-transparent p-3 font-mono text-xs leading-relaxed break-all whitespace-pre-wrap text-zinc-200 outline-none focus:bg-zinc-950/40"
+        spellcheck="false"
+        aria-label="Edit the selected item"
+      ></textarea>
+      {/key}
+      </div>
+    {:else}
+      <div class="min-w-0 flex-1"></div>
+    {/if}
   </div>
 
   <!-- footer -->
@@ -591,6 +815,15 @@
       <span class="ml-auto">{formatHotkey(hotkey)}</span>
     {/if}
   </div>
+
+  {#if qr}
+    <div class="absolute inset-0 z-50 flex items-center justify-center bg-black/60 p-6" onclick={() => (qr = null)} role="presentation">
+      <div class="flex flex-col items-center gap-3 rounded-lg border border-zinc-600 bg-zinc-900 p-4 shadow-2xl" onclick={(e) => e.stopPropagation()} role="dialog" tabindex="-1" onkeydown={() => {}}>
+        <div class="rounded bg-white p-1 [&>svg]:block [&>svg]:max-h-[60vh] [&>svg]:w-auto">{@html qr}</div>
+        <button bind:this={qrCloseEl} class="btn" onclick={() => (qr = null)}>Close</button>
+      </div>
+    </div>
+  {/if}
 
   {#if output}
     <div class="absolute inset-0 z-50 flex items-center justify-center bg-black/60 p-6">
@@ -631,6 +864,9 @@
   }
   .mi {
     @apply flex w-full cursor-pointer items-center gap-2 px-3 py-1.5 text-left hover:bg-sky-700;
+  }
+  .tb {
+    @apply flex cursor-pointer items-center gap-1 rounded-md px-2 py-0.5 text-zinc-300 hover:bg-zinc-800 disabled:cursor-default disabled:opacity-40;
   }
   .btn {
     @apply cursor-pointer rounded-md bg-zinc-700 px-3 py-1 text-sm hover:bg-zinc-600 disabled:opacity-40;

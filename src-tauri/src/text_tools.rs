@@ -53,6 +53,26 @@ fn is_block_starter(line: &str) -> bool {
     false
 }
 
+/// Japanese / Chinese text has no spaces between words, so a wrap inside it
+/// must be joined without one.
+fn is_unspaced_script(c: char) -> bool {
+    matches!(c as u32,
+        0x3000..=0x30FF | 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0xFF00..=0xFFEF
+        // Planes 2 and 3 hold only CJK ideographs.
+        | 0x20000..=0x3FFFF)
+}
+
+fn join_wrapped(paragraph: &mut String, line: &str) {
+    let prev = paragraph.chars().next_back();
+    let next = line.chars().next();
+    if let (Some(prev), Some(next)) = (prev, next) {
+        if !is_unspaced_script(prev) && !is_unspaced_script(next) {
+            paragraph.push(' ');
+        }
+    }
+    paragraph.push_str(line);
+}
+
 fn flush_paragraph(buffer: &mut String, output: &mut Vec<String>) {
     if !buffer.is_empty() {
         let normalized = buffer.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -105,10 +125,7 @@ pub fn reflow(text: &str) -> String {
             continue;
         }
 
-        if !paragraph.is_empty() {
-            paragraph.push(' ');
-        }
-        paragraph.push_str(trimmed);
+        join_wrapped(&mut paragraph, trimmed);
     }
 
     flush_paragraph(&mut paragraph, &mut output);
@@ -125,6 +142,35 @@ pub fn reflow(text: &str) -> String {
         collapsed.pop();
     }
     collapsed.join("\n")
+}
+
+/// Removes the leading whitespace shared by all non-blank lines.
+/// Whitespace-only lines do not count toward the shared indent.
+pub fn unindent(text: &str) -> String {
+    let indent = |l: &str| l.len() - l.trim_start_matches([' ', '\t']).len();
+    let mut common: Option<&str> = None;
+    for line in text.lines().filter(|l| !l.trim().is_empty()) {
+        let prefix = &line[..indent(line)];
+        common = Some(match common {
+            None => prefix,
+            Some(c) => {
+                let n = c.bytes().zip(prefix.bytes()).take_while(|(a, b)| a == b).count();
+                &c[..n]
+            }
+        });
+    }
+    let common = common.unwrap_or("");
+    let out: Vec<&str> = text
+        .split('\n')
+        .map(|l| {
+            if l.trim().is_empty() {
+                l.trim_start_matches([' ', '\t'])
+            } else {
+                &l[common.len()..]
+            }
+        })
+        .collect();
+    out.join("\n")
 }
 
 /// Merges an edit of `base` with copies appended to the buffer since then.
@@ -248,6 +294,38 @@ mod tests {
         let result = reflow(input);
         // Assert
         assert_eq!(result, "a\n\nb");
+    }
+
+    #[test]
+    fn reflow_joins_japanese_without_space() {
+        // Arrange
+        let input = "⏺ これは日本語の\n  文章です。React\n  を使う。\n  - 項目が\n    続く\n  - English then\n    日本語";
+        // Act
+        let result = reflow(input);
+        // Assert
+        assert_eq!(
+            result,
+            "これは日本語の文章です。Reactを使う。\n- 項目が続く\n- English then日本語"
+        );
+        assert_eq!(reflow("𠮷\n𠮷"), "𠮷𠮷");
+        assert_eq!(reflow("\u{31350}\n\u{31350}"), "\u{31350}\u{31350}");
+    }
+
+    #[test]
+    fn unindent_removes_shared_indent_only() {
+        // Arrange
+        let input = "    fn a() {\n        b();\n\n    }\n";
+        // Act
+        let result = unindent(input);
+        // Assert
+        assert_eq!(result, "fn a() {\n    b();\n\n}\n");
+    }
+
+    #[test]
+    fn unindent_ignores_whitespace_only_lines_and_mixed_tabs() {
+        assert_eq!(unindent("\t\tx\n  \n\ty"), "\tx\n\ny");
+        assert_eq!(unindent("  a\n\tb"), "  a\n\tb");
+        assert_eq!(unindent(""), "");
     }
 
     #[test]

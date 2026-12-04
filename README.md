@@ -24,18 +24,22 @@ certificate and notarized by Apple. Requires macOS 13 or later.
 
 | Icon | Action | Sends data outside? |
 |---|---|---|
-| ✎ | Edit the text in an editor window | No |
 | `>_` | Run a command from `config.yaml` with the text as `$1` | Only if your command does |
 | ✂ | Split into items by line, or by blank line | No |
 | ⌨ | Type it key by key after a 3-second countdown (only items made of keyboard characters) | No |
-| ¶ | Join wrapped lines (local), or **Smart join** (local join + AI cleanup) | Smart join: **AI** |
+| ▦ | Show the text as a 2D code (QR code) | No |
 | 文A | Translate (Japanese ↔ English by default) | **AI** |
 | 💬 | Chat about the text with Claude Code, Codex or fm (see below) | **AI** |
 | 🗑 | Delete | No |
 
   Every action that sends the text to an AI provider has a gold **AI** badge, so you do not send secrets by accident.
-  Results of split, join and translate are added at the top and the original is kept. As with copying, a result
+  Results of split and translate are added at the top and the original is kept. As with copying, a result
   identical to an existing item moves that item to the top instead of adding a duplicate.
+
+- **Editing**: the preview on the right is an editor. Click it and type; changes are saved as you go (⌘E moves the
+  cursor there, Esc goes back to the search field). The toolbar above it rewrites the selection, or all the text
+  when nothing is selected: **Unindent**, **Join lines** (join wrapped lines) and **Smart join** (local join + AI
+  cleanup, marked **AI**). ⌘Z undoes them.
 
 - **Type**: for windows that refuse a paste, such as a VNC viewer or a password prompt. After you press ⌨, bring
   the target window to the front during the countdown shown in the menu bar; Stashling then types the text one key
@@ -100,7 +104,7 @@ The chat window talks to an AI CLI on your Mac:
 | ↵ | Paste |
 | ⌘↵ | Copy only |
 | ⌘1 – ⌘9 | Paste the n-th item |
-| ⌘E | Edit |
+| ⌘E | Move the cursor to the editor (Esc to go back) |
 | ⌘⌫ | Delete |
 | Esc | Close |
 
