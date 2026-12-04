@@ -40,7 +40,8 @@
   let transforming = $state<string | null>(null);
   let qr = $state<string | null>(null);
   let qrCloseEl: HTMLButtonElement | undefined = $state();
-  let unsaved: { id: number; text: string } | null = null;
+  /** Text not yet stored, per item. A failed save stays here and is retried. */
+  const unsaved = new Map<number, string>();
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
   let saveChain: Promise<void> = Promise.resolve();
   let saveFailures = 0;
@@ -74,7 +75,7 @@
     const id = current.id;
     localEdits.set(id, { text, seq: ++editSeq });
     draft = { id, text };
-    unsaved = { id, text };
+    unsaved.set(id, text);
     // Coming back to this item before the reload must show what was typed.
     const row = items.find((i) => i.id === id);
     if (row) row.text = text;
@@ -90,16 +91,22 @@
    */
   async function flushSave(): Promise<boolean> {
     clearTimeout(saveTimer);
-    const pending = unsaved;
-    unsaved = null;
+    const pending = [...unsaved];
+    unsaved.clear();
     const failuresBefore = saveFailures;
-    if (pending) {
+    if (pending.length > 0) {
       saveChain = saveChain.then(async () => {
-        try {
-          await api.updateItemText(pending.id, pending.text);
-        } catch (e) {
-          saveFailures++;
-          showNotice(errorText(e), true);
+        for (const [id, text] of pending) {
+          try {
+            await api.updateItemText(id, text);
+          } catch (e) {
+            saveFailures++;
+            showNotice(errorText(e), true);
+            // Retry later (e.g. the database was locked by another process), unless the
+            // item is gone: then no retry can succeed, and it would block every action.
+            const exists = await api.getItem(id).then((i) => i !== null, () => true);
+            if (exists && !unsaved.has(id)) unsaved.set(id, text);
+          }
         }
       });
     }
@@ -143,7 +150,8 @@
     const seq = reset ? ++loadSeq : loadSeq;
     if (!reset) loadingMore = true;
     try {
-      // Edits up to `seenSeq` are saved before the read; later ones are laid over it.
+      // Edits up to `seenSeq` are saved before the read; later ones, and ones whose
+      // save failed, are laid over it.
       const seenSeq = editSeq;
       await flushSave();
       const offset = reset ? 0 : fetched;
@@ -154,12 +162,14 @@
       hasMore = page.length === limit;
       for (const row of page) {
         const edit = localEdits.get(row.id);
-        if (edit && edit.seq > seenSeq) row.text = edit.text;
+        if (edit && (edit.seq > seenSeq || unsaved.has(row.id))) row.text = edit.text;
       }
       if (reset) {
         // Only a reset prunes: a pending older reset could still apply a read that
         // predates edits a finished page load has seen saved.
-        for (const [id, edit] of localEdits) if (edit.seq <= seenSeq) localEdits.delete(id);
+        for (const [id, edit] of localEdits) {
+          if (edit.seq <= seenSeq && !unsaved.has(id)) localEdits.delete(id);
+        }
         // Keep the edited item selected by id: a new copy at the top or a search that
         // no longer matches would otherwise put another item under the typing cursor.
         const keep = editingId ?? draft?.id ?? null;
