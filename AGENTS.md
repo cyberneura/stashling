@@ -25,6 +25,7 @@ src-tauri/src/
   config.rs               ~/.config/stashling/config.yaml と config_override_command
   ai.rs                   OpenAI / Anthropic 呼び出し (API キーは WebView に渡さない)
   text_tools.rs           分割・reflow (home-files/rust/reflow-clipboard-text の移植)・日本語判定
+  qr.rs                   QR コードの SVG (非 ASCII は UTF-8 ECI + バイトモード。`QrCode::new` は日本語を Kanji モードにして化ける)
   revolver.rs             clipboard-revolver (エントリを順番にコピー)
   keytype.rs              1 文字ずつキー入力する Type 機能 (pbtype の移植。US 配列のキーコード表)
   cli.rs                  `stashling add / revolver / palette` (Tauri を組み立てる前に処理して終了する)
@@ -58,6 +59,9 @@ skills/stashling/         エージェントスキル (~/.claude/skills/stashlin
 - 2D コード (QR) は Rust の `qrcode` crate で SVG を作り、パネル内のダイアログで出す
 - テキストの編集はパネル右側のプレビュー欄 (textarea) で直接行い、入力の 400ms 後と項目の切り替え・操作の前に保存する。
   編集中はホバーで選択を変えない (マウスが一覧を横切っても編集対象が変わらないように)
+  編集中の本文の正は手元 (項目 id ごとの版番号付き `localEdits`)。一覧の再取得は保存キューを流してから読み、
+  取得開始より新しい入力を応答に重ねる。失敗した保存は項目が残っていれば再試行し、それまでその項目の操作を止める。
+  フロントエンドにテスト基盤は無いので、ここを変えたらローカルレビューで競合の経路を確かめる
 - コピーバッファは通常ウインドウ。開いている間だけ ActivationPolicy を Regular にする
   (フォーカスと Edit メニューの ⌘C/⌘V のため)
 - 一覧のチェックボックスで選んだ項目に、Revolver / Palette / 一括貼り付け / 一括削除ができる。Revolver と
