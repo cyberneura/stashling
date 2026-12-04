@@ -1,6 +1,6 @@
 [package]
 name = "stashling"
-version = "0.7.0"
+version = "0.8.0"
 description = "Clipboard history in the macOS menu bar"
 edition = "2021"
 publish = false
@@ -24,6 +24,7 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 tokio = { version = "1", features = ["process", "time"] }
 toml = "0.8"
 libc = "0.2"
+qrcode = { version = "0.15", default-features = false, features = ["std", "svg"] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
 objc2 = "0.6"
@@ -31,3 +32,6 @@ objc2-foundation = { version = "0.3.2", default-features = false, features = ["s
 core-graphics = "0.24"
 core-foundation = "0.10"
 objc2-service-management = { version = "0.3.2", default-features = false, features = ["std", "SMAppService", "objc2", "objc2-foundation"] }
+
+[dev-dependencies]
+rqrr = "0.11"

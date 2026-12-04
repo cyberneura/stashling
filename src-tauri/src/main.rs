@@ -12,6 +12,7 @@ mod licenses;
 mod login_item;
 #[cfg(target_os = "macos")]
 mod panel;
+mod qr;
 #[cfg(target_os = "macos")]
 mod pasteboard;
 mod revolver;
@@ -599,25 +600,32 @@ fn resolved_config(state: &AppState) -> CmdResult<Config> {
     Ok(c)
 }
 
-/// Joins wrapped lines locally; with `ai`, the result is also cleaned by the LLM.
 #[tauri::command]
-async fn join_item(app: AppHandle, id: i64, ai: bool) -> CmdResult<Item> {
-    let state = app.state::<AppState>();
-    let text = text_tools::reflow(&load_text(&state, id)?);
-    let text = if ai {
-        let cfg = tauri::async_runtime::spawn_blocking({
-            let app = app.clone();
-            move || resolved_config(&app.state::<AppState>())
-        })
-        .await
-        .map_err(err)??;
-        ai::complete(&cfg.ai, ai::JOIN_SYSTEM_PROMPT, &text).await?
-    } else {
-        text
-    };
-    add_texts(&app, &state, &[text])?
-        .pop()
-        .ok_or_else(|| "nothing added".into())
+fn reflow_text(text: String) -> String {
+    text_tools::reflow(&text)
+}
+
+#[tauri::command]
+fn unindent_text(text: String) -> String {
+    text_tools::unindent(&text)
+}
+
+/// Joins wrapped lines locally, then lets the LLM clean up what reflow cannot judge.
+#[tauri::command]
+async fn smart_join_text(app: AppHandle, text: String) -> CmdResult<String> {
+    let text = text_tools::reflow(&text);
+    let cfg = tauri::async_runtime::spawn_blocking({
+        let app = app.clone();
+        move || resolved_config(&app.state::<AppState>())
+    })
+    .await
+    .map_err(err)??;
+    ai::complete(&cfg.ai, ai::JOIN_SYSTEM_PROMPT, &text).await
+}
+
+#[tauri::command]
+fn qr_code_svg(state: State<'_, AppState>, id: i64) -> CmdResult<String> {
+    qr::svg(&load_text(&state, id)?)
 }
 
 #[tauri::command]
@@ -1212,17 +1220,6 @@ fn open_aux_window(app: &AppHandle, label: String, route: String, title: String,
 }
 
 #[tauri::command]
-fn open_editor(app: AppHandle, id: i64) {
-    open_aux_window(
-        &app,
-        format!("editor-{id}"),
-        format!("/edit/{id}"),
-        "Stashling – Edit".into(),
-        (720.0, 520.0),
-    );
-}
-
-#[tauri::command]
 fn open_buffer(app: AppHandle) {
     open_aux_window(
         &app,
@@ -1499,7 +1496,10 @@ fn main() -> std::process::ExitCode {
             move_item,
             add_text,
             split_item,
-            join_item,
+            reflow_text,
+            unindent_text,
+            smart_join_text,
+            qr_code_svg,
             translate_item,
             chat_item,
             list_commands,
@@ -1514,7 +1514,6 @@ fn main() -> std::process::ExitCode {
             revolver_step_command,
             stop_revolver,
             revolver_status,
-            open_editor,
             open_buffer,
             close_panel,
             buffer_get,
