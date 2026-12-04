@@ -41,7 +41,7 @@
   let qr = $state<string | null>(null);
   let qrCloseEl: HTMLButtonElement | undefined = $state();
   /** Text not yet stored, per item. A failed save stays here and is retried. */
-  const unsaved = new Map<number, string>();
+  const unsaved = new Map<number, { text: string; seq: number }>();
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
   let saveChain: Promise<void> = Promise.resolve();
   let saveFailures = 0;
@@ -73,9 +73,10 @@
     if (!current) return;
     const text = (e.currentTarget as HTMLTextAreaElement).value;
     const id = current.id;
-    localEdits.set(id, { text, seq: ++editSeq });
+    const edit = { text, seq: ++editSeq };
+    localEdits.set(id, edit);
     draft = { id, text };
-    unsaved.set(id, text);
+    unsaved.set(id, edit);
     // Coming back to this item before the reload must show what was typed.
     const row = items.find((i) => i.id === id);
     if (row) row.text = text;
@@ -96,16 +97,18 @@
     const failuresBefore = saveFailures;
     if (pending.length > 0) {
       saveChain = saveChain.then(async () => {
-        for (const [id, text] of pending) {
+        for (const [id, edit] of pending) {
           try {
-            await api.updateItemText(id, text);
+            await api.updateItemText(id, edit.text);
           } catch (e) {
             saveFailures++;
             showNotice(errorText(e), true);
             // Retry later (e.g. the database was locked by another process), unless the
             // item is gone: then no retry can succeed, and it would block every action.
+            // A newer edit, queued or already saved, must not be overwritten by this one.
             const exists = await api.getItem(id).then((i) => i !== null, () => true);
-            if (exists && !unsaved.has(id)) unsaved.set(id, text);
+            const latest = localEdits.get(id)?.seq === edit.seq;
+            if (exists && latest && !unsaved.has(id)) unsaved.set(id, edit);
           }
         }
       });
