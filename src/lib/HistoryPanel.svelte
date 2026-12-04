@@ -41,7 +41,7 @@
   let qr = $state<string | null>(null);
   let qrCloseEl: HTMLButtonElement | undefined = $state();
   /** Text not yet stored, per item. A failed save stays here and is retried. */
-  const unsaved = new Map<number, { text: string; seq: number }>();
+  const unsaved = new Map<number, { text: string; seq: number; failed?: boolean }>();
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
   let saveChain: Promise<void> = Promise.resolve();
   let saveFailures = 0;
@@ -90,7 +90,7 @@
    * on the old text. A counter, not a flag: the blur that starts the save and the
    * click that follows both wait on it, and both must see the failure.
    */
-  async function flushSave(): Promise<boolean> {
+  async function flushSave(forIds?: number[]): Promise<boolean> {
     clearTimeout(saveTimer);
     const pending = [...unsaved];
     unsaved.clear();
@@ -108,13 +108,16 @@
             // A newer edit, queued or already saved, must not be overwritten by this one.
             const exists = await api.getItem(id).then((i) => i !== null, () => true);
             const latest = localEdits.get(id)?.seq === edit.seq;
-            if (exists && latest && !unsaved.has(id)) unsaved.set(id, edit);
+            if (exists && latest && !unsaved.has(id)) unsaved.set(id, { ...edit, failed: true });
           }
         }
       });
     }
     await saveChain;
-    return saveFailures === failuresBefore;
+    // A failure counted before this call can still be waiting for its retry. Only the
+    // items the caller uses count, so one unsavable item does not block the others.
+    const retrying = [...unsaved].some(([id, e]) => e.failed && (!forIds || forIds.includes(id)));
+    return saveFailures === failuresBefore && !retrying;
   }
 
   function focusEditor() {
@@ -260,12 +263,13 @@
     });
   }
 
-  async function run<T>(id: number, action: () => Promise<T>): Promise<T | undefined> {
+  /** `readsText` false: the action does not use the text, so an unsaved edit does not stop it. */
+  async function run<T>(id: number, action: () => Promise<T>, readsText = true): Promise<T | undefined> {
     busyId = id;
     menu = null;
     try {
       // Actions read the item from the database, so typed text must be stored first.
-      if (!(await flushSave())) return undefined;
+      if (!(await flushSave([id])) && readsText) return undefined;
       return await action();
     } catch (e) {
       showNotice(errorText(e), true);
@@ -281,7 +285,7 @@
   }
 
   async function remove(item: Item) {
-    await run(item.id, () => api.deleteItem(item.id));
+    await run(item.id, () => api.deleteItem(item.id), false);
   }
 
   async function split(item: Item, mode: 'lines' | 'paragraphs') {
@@ -377,9 +381,9 @@
     armedDelete = null;
   }
 
-  async function bulk<T>(action: () => Promise<T>): Promise<T | undefined> {
+  async function bulk<T>(ids: number[], action: () => Promise<T>, readsText = true): Promise<T | undefined> {
     try {
-      if (!(await flushSave())) return undefined;
+      if (!(await flushSave(ids)) && readsText) return undefined;
       return await action();
     } catch (e) {
       showNotice(errorText(e), true);
@@ -390,13 +394,13 @@
   async function openTools(mode: 'revolver' | 'palette') {
     // Taken now: the checks can change while a save is awaited.
     const ids = checkedIds;
-    const n = await bulk(() => api.openTools(mode, ids));
+    const n = await bulk(ids, () => api.openTools(mode, ids));
     if (n) clearChecked();
   }
 
   async function pasteChecked() {
     const ids = checkedIds;
-    const r = await bulk(() => api.pasteItems(ids, true));
+    const r = await bulk(ids, () => api.pasteItems(ids, true));
     if (!r) return;
     clearChecked();
     if (r.notice) showNotice(r.notice, true);
@@ -410,7 +414,7 @@
       return;
     }
     const ids = armedDelete ?? [];
-    const done = await bulk(() => api.deleteItems(ids).then(() => true));
+    const done = await bulk(ids, () => api.deleteItems(ids).then(() => true), false);
     if (done) clearChecked();
   }
 
