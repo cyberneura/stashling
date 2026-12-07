@@ -3,6 +3,8 @@
 A clipboard history app that lives in the macOS menu bar.
 Press **⌥⌘V** to open the history, then click an item (or press ↵) to paste it into the app you were using.
 
+Website: https://www.cyberneura.com/app/stashling
+
 ## Install
 
 ```sh
