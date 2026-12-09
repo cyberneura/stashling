@@ -1750,6 +1750,7 @@ fn main() -> std::process::ExitCode {
                 if let Some(dir) = cli::data_dir() {
                     let _ = std::fs::remove_file(dir.join(cli::PID_FILE));
                 }
+                ocr::stop_capture();
                 if let Some(state) = app.try_state::<AppState>() {
                     let _ = std::fs::remove_file(state.data_dir.join(OCR_CAPTURE_FILE));
                 }

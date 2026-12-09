@@ -9,6 +9,11 @@ use objc2_vision::{
 };
 use std::path::Path;
 use std::process::Command;
+use std::sync::atomic::{AtomicI32, Ordering};
+
+/// The running `screencapture`, so that quitting can stop it before it writes a file
+/// nobody will delete. 0 when none.
+static CAPTURE_PID: AtomicI32 = AtomicI32::new(0);
 
 // Declared here because core-graphics 0.24 reads the C `bool` result as a 32-bit int.
 #[link(name = "CoreGraphics", kind = "framework")]
@@ -45,16 +50,30 @@ pub fn capture_text(path: &Path) -> Result<Option<Vec<String>>, String> {
     }
     let _cleanup = RemoveOnDrop(path);
     // -x: no shutter sound, -o: no window shadow when a window is picked with Space.
-    let status = Command::new("/usr/sbin/screencapture")
+    let mut child = Command::new("/usr/sbin/screencapture")
         .args(["-i", "-x", "-o"])
         .arg(path)
-        .status()
+        .spawn()
         .map_err(|e| format!("Cannot run screencapture: {e}"))?;
+    CAPTURE_PID.store(child.id() as i32, Ordering::SeqCst);
+    let status = child.wait();
+    CAPTURE_PID.store(0, Ordering::SeqCst);
+    let status = status.map_err(|e| format!("screencapture failed: {e}"))?;
     // A cancelled selection exits non-zero on some macOS versions and 0 with no file on others.
     if !status.success() || !path.exists() {
         return Ok(None);
     }
     recognize_text(path).map(Some)
+}
+
+/// Stops a capture in progress; it exits without writing the image.
+pub fn stop_capture() {
+    let pid = CAPTURE_PID.swap(0, Ordering::SeqCst);
+    if pid > 0 {
+        // SAFETY: plain signal; the pid is cleared as soon as the child is reaped,
+        // so it still names our own child here.
+        unsafe { libc::kill(pid, libc::SIGTERM) };
+    }
 }
 
 /// Recognised lines, in the order Vision reports them (in practice top to bottom).
