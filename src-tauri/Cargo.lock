@@ -3915,7 +3915,7 @@ checksum = "6ce2be8dc25455e1f91df71bfa12ad37d7af1092ae736f3a6cd0e37bc7810596"
 
 [[package]]
 name = "stashling"
-version = "0.9.0"
+version = "0.10.0"
 dependencies = [
  "core-foundation",
  "core-graphics 0.24.0",

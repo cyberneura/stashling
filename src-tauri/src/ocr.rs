@@ -22,6 +22,12 @@ extern "C" {
     fn CGRequestScreenCaptureAccess() -> bool;
 }
 
+/// Whether Screen Recording is allowed, without asking.
+pub fn screen_capture_preflight() -> bool {
+    // SAFETY: plain query with no arguments.
+    unsafe { CGPreflightScreenCaptureAccess() }
+}
+
 /// Without Screen Recording permission `screencapture` still "succeeds" but the
 /// image holds only the wallpaper, so OCR would silently find nothing.
 /// The first call shows the system prompt; later calls only report.

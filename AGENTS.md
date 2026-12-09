@@ -32,11 +32,14 @@ src-tauri/src/
   cli.rs                  `stashling add / revolver / palette` (Tauri を組み立てる前に処理して終了する)
   inbox.rs                CLI → アプリの受け渡し (アプリデータの inbox/ に JSON を置き、監視ループが拾って消す)
   cli_install.rs          /usr/local/bin/stashling へのリンク作成 (queryfolio の移植)
-  login_item.rs           メニューバーの「Launch at Login」(SMAppService。状態は OS 側が持ち、アプリは保存しない)
+  login_item.rs           設定ウインドウの「Launch at Login」(SMAppService。状態は OS 側が持ち、アプリは保存しない)
+  settings.rs             設定ウインドウのフォームと config.yaml への書き戻し (行単位の編集)
+  about.rs                About ペインのバージョン・ビルド日時 (build.rs の STASHLING_BUILT_AT)・タイムゾーン略称
   licenses.rs             自身の LICENSE と THIRD-PARTY-NOTICES.txt を埋め込み、メニューの Third-Party Licenses… と `--license` で出す
   chat_agent.rs           チャットの AI (Claude Code / Codex / fm) を子プロセスで起動し、標準入出力を chat ウインドウへ中継
 src/lib/chat/             チャット画面 (ChatView / ChatLog / ChatQuestion) と会話の状態 (chat.svelte.ts)
 src/lib/ToolsView.svelte Tools ウインドウ (Revolver / Palette を切り替えて使い回す)
+src/lib/settings/         設定ウインドウ (SettingsView: General / OCR / Type & Revolver / AI / Commands / Permissions / About、HotkeyInput)
 src/lib/tooltip.ts        自作ツールチップ (`use:tooltip`)。title 属性は表示が遅いので使わない
 vendor/beckwell-ai-chat/  チャットエンジン (git submodule)。`$ai-chat/...` で import する
 skills/stashling/         エージェントスキル (~/.claude/skills/stashling からリンク)
@@ -70,10 +73,15 @@ skills/stashling/         エージェントスキル (~/.claude/skills/stashlin
 - Type (⌨) は ASCII (キーボードの文字) だけの項目に出す。カウントダウンの間に入力先を前面に出してもらい、
   その時の前面のアプリへ打つ (宛先は確かめない)。Shift を先に押して長めに保持し、キーのイベントにも Shift フラグを
   立てる (遅い VNC で大文字が小文字になるのを防ぐ。pbtype と同じ)
-- OCR コピーは config.yaml の `ocr_copy_enabled` で有効にし、`ocr_copy_hotkey` (既定 ⇧⌘2) で起動する。
+- OCR コピーは設定 (config.yaml の `ocr_copy_enabled`) で有効にし、`ocr_copy_hotkey` (既定 ⇧⌘2) で起動する。
   Vision は swift スクリプトではなく objc2-vision で直接呼ぶ (Command Line Tools が不要で、常駐プロセスなので
   2 回目以降はモデルの読み込みが済んで速い)。読んだ文字はクリップボードと履歴に入れ、通知には文字数だけを出す
   (画面上のパスワードが通知センターに残らないように)。画面収録の許可が無いと壁紙しか写らないので、撮る前に確かめる
+- 設定ウインドウは config.yaml を行単位で書き換える (yaml-edit は依存が重いので使わない)。変わったキーの行だけを
+  直し (commands は丸ごと書き直す)、書いた結果を読み直して、フォームと一致しない・フォーム外のキーが変わった時は書かない。
+  ホットキーはファイルを書く前に切り替え、登録できなければ元のキーに戻して保存しない (ファイルと動作中の設定を揃える)。
+  config.yaml の読み込みエラーは値を含めない (serde のメッセージは値を引用し、api_key が画面に出るため)。WebView には config.yaml の本文を渡さず
+  (api_key があり得る)、外部での変更は本文の sha256 で検出する。Launch at Login は OS が状態を持つのでその場で切り替える
 - CLI には履歴を読み出すコマンドを作らない (パスワードも入っているので、エージェントに読ませない)
 - `config_override_command` は AI 機能を初めて使う時にだけ実行する (起動時に 1Password を叩かない)
 

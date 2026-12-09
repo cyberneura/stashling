@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod about;
 mod ai;
 mod chat_agent;
 mod cli;
@@ -18,6 +19,7 @@ mod qr;
 #[cfg(target_os = "macos")]
 mod pasteboard;
 mod revolver;
+mod settings;
 mod store;
 mod text_tools;
 
@@ -31,7 +33,7 @@ use std::sync::Mutex;
 use std::time::Duration;
 use store::{Item, NewContent, Store};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
-use tauri::tray::{TrayIconBuilder, TrayIconEvent};
+use tauri::tray::TrayIconBuilder;
 use tauri::{
     AppHandle, Emitter, LogicalPosition, Manager, State, WebviewUrl, WebviewWindow,
     WebviewWindowBuilder, WindowEvent, Wry,
@@ -88,7 +90,6 @@ struct AppState {
 
 struct TrayItems {
     buffer: CheckMenuItem<Wry>,
-    login: CheckMenuItem<Wry>,
     revolver_stop: MenuItem<Wry>,
     typing_stop: MenuItem<Wry>,
 }
@@ -1307,18 +1308,62 @@ fn register_ocr_hotkey(app: &AppHandle) -> CmdResult<()> {
     Ok(())
 }
 
-fn reload_config(app: &AppHandle) -> CmdResult<()> {
+/// Moves the history and OCR hotkeys to `cfg` as one change. The old keys are released first
+/// (the new history key may be the old OCR key), and when a new key cannot be registered the
+/// old ones are put back, so the keys in use always belong to one config.
+fn switch_hotkeys(app: &AppHandle, cfg: &config::Config) -> CmdResult<()> {
+    let main: Shortcut = cfg.hotkey.parse().map_err(|e| format!("hotkey {}: {e}", cfg.hotkey))?;
+    let ocr: Option<Shortcut> = match cfg.ocr_copy_enabled {
+        true => Some(
+            cfg.ocr_copy_hotkey
+                .parse()
+                .map_err(|e| format!("ocr_copy_hotkey {}: {e}", cfg.ocr_copy_hotkey))?,
+        ),
+        false => None,
+    };
     let state = app.state::<AppState>();
-    let cfg = config::load(&config::config_path())?;
+    let mut hk = state.hotkeys.lock().unwrap();
+    let old = [hk.main, hk.ocr];
+    if old == [Some(main), ocr] {
+        return Ok(());
+    }
+    let gs = app.global_shortcut();
+    for sc in old.iter().flatten() {
+        let _ = gs.unregister(*sc);
+    }
+    let mut registered = Vec::new();
+    for (sc, name, spec) in [
+        (Some(main), "hotkey", &cfg.hotkey),
+        (ocr, "ocr_copy_hotkey", &cfg.ocr_copy_hotkey),
+    ] {
+        let Some(sc) = sc else { continue };
+        if let Err(e) = gs.register(sc) {
+            for done in registered {
+                let _ = gs.unregister(done);
+            }
+            for sc in old.iter().flatten() {
+                let _ = gs.register(*sc);
+            }
+            return Err(format!("{name} {spec}: {e}"));
+        }
+        registered.push(sc);
+    }
+    hk.main = Some(main);
+    hk.ocr = ocr;
+    Ok(())
+}
+
+/// Puts `cfg` in use, or nothing of it when its hotkeys cannot be registered.
+fn use_config(app: &AppHandle, cfg: config::Config) -> CmdResult<()> {
+    switch_hotkeys(app, &cfg)?;
+    let state = app.state::<AppState>();
     *state.config.lock().unwrap() = cfg;
     *state.resolved_config.lock().unwrap() = None;
-    let mut main = register_main_hotkey(app);
-    let ocr = register_ocr_hotkey(app);
-    // The new main key may have been held by the old OCR key, which is released only now.
-    if main.is_err() && ocr.is_ok() {
-        main = register_main_hotkey(app);
-    }
-    main.and(ocr)
+    Ok(())
+}
+
+fn reload_config(app: &AppHandle) -> CmdResult<()> {
+    use_config(app, config::load(&config::config_path())?)
 }
 
 fn notify_error(app: &AppHandle, message: String) {
@@ -1409,6 +1454,204 @@ fn ocr_copy_inner(app: &AppHandle) -> CmdResult<Option<usize>> {
     Ok(Some(chars))
 }
 
+// ---------------------------------------------------------------- settings window
+
+const SETTINGS_WINDOW: &str = "settings";
+const EVENT_SETTINGS_PANE: &str = "settings-pane";
+
+/// Opens the Settings window on `pane`. A window that is already open is told to switch.
+fn open_settings_pane(app: &AppHandle, pane: &str) {
+    if app.get_webview_window(SETTINGS_WINDOW).is_some() {
+        let _ = app.emit_to(SETTINGS_WINDOW, EVENT_SETTINGS_PANE, pane);
+    }
+    open_aux_window(
+        app,
+        SETTINGS_WINDOW.into(),
+        format!("/settings/{pane}"),
+        "Stashling Settings".into(),
+        (760.0, 560.0),
+    );
+}
+
+#[tauri::command]
+fn open_licenses(app: AppHandle) {
+    open_aux_window(
+        &app,
+        "licenses".into(),
+        "/licenses".into(),
+        "Third-Party Licenses".into(),
+        (680.0, 600.0),
+    );
+}
+
+#[tauri::command]
+fn about_info(app: AppHandle) -> about::AboutInfo {
+    about::info(app.package_info().version.to_string())
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct LoginStatus {
+    enabled: bool,
+    /// Registered but turned off in System Settings; only the user can allow it there.
+    requires_approval: bool,
+}
+
+fn login_status() -> LoginStatus {
+    LoginStatus {
+        enabled: login_item::is_enabled(),
+        requires_approval: login_item::requires_approval(),
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct Permissions {
+    accessibility: bool,
+    screen_recording: bool,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SettingsPage {
+    form: settings::SettingsForm,
+    /// sha256 of config.yaml as read. The text itself is not sent: it may hold an API key,
+    /// which must not reach the WebView.
+    revision: String,
+    /// The error when config.yaml cannot be read; the form then shows the settings in use.
+    error: Option<String>,
+    config_path: String,
+    login: LoginStatus,
+    permissions: Permissions,
+}
+
+fn settings_page(app: &AppHandle) -> SettingsPage {
+    let text = config::read(&config::config_path());
+    let parsed = text.as_deref().map_err(Clone::clone).and_then(config::parse);
+    let (form, error) = match parsed {
+        Ok(c) => (settings::SettingsForm::from_config(&c), None),
+        Err(e) => {
+            let in_use = app.state::<AppState>().config.lock().unwrap().clone();
+            (settings::SettingsForm::from_config(&in_use), Some(e))
+        }
+    };
+    SettingsPage {
+        form,
+        // An unreadable file has no revision; saving reads it again and stops there.
+        revision: text.map(|t| store::sha256_hex(t.as_bytes())).unwrap_or_default(),
+        error,
+        config_path: config::config_path().to_string_lossy().into_owned(),
+        login: login_status(),
+        permissions: Permissions {
+            accessibility: pasteboard::accessibility_trusted(false),
+            screen_recording: ocr::screen_capture_preflight(),
+        },
+    }
+}
+
+#[tauri::command]
+fn settings_load(app: AppHandle) -> SettingsPage {
+    settings_page(&app)
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SaveResult {
+    page: SettingsPage,
+    /// The file could not be put in use (a hotkey another app holds, for example); the
+    /// previous settings stay in use.
+    problem: Option<String>,
+}
+
+/// Writes the form to config.yaml and puts it in use. The hotkeys are switched before the
+/// file is written, so a key that cannot be registered leaves both the file and the running
+/// settings as they were. Runs on the main thread (a sync command), where hotkeys are registered.
+#[tauri::command]
+fn settings_save(app: AppHandle, form: settings::SettingsForm, revision: String) -> CmdResult<SaveResult> {
+    let problems = form.problems();
+    if !problems.is_empty() {
+        return Err(problems.join("\n"));
+    }
+    let path = config::config_path();
+    let text = config::read(&path)?;
+    if store::sha256_hex(text.as_bytes()) != revision {
+        return Err("config.yaml was changed outside this window. Press Reload to load it (this discards your unsaved changes).".into());
+    }
+    let edited = settings::apply(&text, &form)?;
+    let cfg = config::parse(&edited)?;
+    let previous = app.state::<AppState>().config.lock().unwrap().clone();
+    switch_hotkeys(&app, &cfg).map_err(|e| format!("Not saved: {e}"))?;
+    if let Err(e) = config::write(&path, &edited) {
+        let _ = switch_hotkeys(&app, &previous);
+        return Err(e);
+    }
+    use_config(&app, cfg)?;
+    Ok(SaveResult {
+        page: settings_page(&app),
+        problem: None,
+    })
+}
+
+/// Applies config.yaml as it is on disk (after editing it by hand).
+#[tauri::command]
+fn settings_reload(app: AppHandle) -> SaveResult {
+    let problem = reload_config(&app).err();
+    SaveResult {
+        page: settings_page(&app),
+        problem,
+    }
+}
+
+#[tauri::command]
+fn settings_open_file() -> CmdResult<()> {
+    let path = config::config_path();
+    config::ensure_file(&path).map_err(err)?;
+    std::process::Command::new("open")
+        .arg("-t")
+        .arg(path)
+        .spawn()
+        .map(|_| ())
+        .map_err(err)
+}
+
+/// Turns Launch at Login on or off right away; the OS keeps the state, not config.yaml.
+#[tauri::command]
+fn login_set(enabled: bool) -> CmdResult<LoginStatus> {
+    if login_item::requires_approval() {
+        login_item::open_login_items_settings();
+        return Ok(login_status());
+    }
+    login_item::set_enabled(enabled)?;
+    if login_item::requires_approval() {
+        login_item::open_login_items_settings();
+    }
+    Ok(login_status())
+}
+
+#[tauri::command]
+fn open_permission(kind: String) -> CmdResult<()> {
+    let pane = match kind.as_str() {
+        "accessibility" => {
+            if pasteboard::accessibility_trusted(true) {
+                return Ok(());
+            }
+            "Privacy_Accessibility"
+        }
+        "screen_recording" => {
+            if ocr::screen_capture_allowed() {
+                return Ok(());
+            }
+            "Privacy_ScreenCapture"
+        }
+        _ => return Err(format!("unknown permission {kind}")),
+    };
+    std::process::Command::new("open")
+        .arg(format!("x-apple.systempreferences:com.apple.preference.security?{pane}"))
+        .spawn()
+        .map(|_| ())
+        .map_err(err)
+}
+
 /// A modal alert from a menu bar action, where no window is open to show a notice.
 fn show_dialog(message: &str) {
     eprintln!("stashling: {message}");
@@ -1417,12 +1660,6 @@ fn show_dialog(message: &str) {
         .arg("on run argv\ndisplay dialog (item 1 of argv) buttons {\"OK\"} default button 1 with title \"Stashling\"\nend run")
         .arg(message)
         .spawn();
-}
-
-fn sync_login_check(app: &AppHandle) {
-    if let Some(items) = app.try_state::<TrayItems>() {
-        let _ = items.login.set_checked(login_item::is_enabled());
-    }
 }
 
 fn build_tray(app: &AppHandle) -> tauri::Result<()> {
@@ -1439,30 +1676,18 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let buffer_open = MenuItem::with_id(app, "buffer_open", "Open Copy Buffer…", true, None::<&str>)?;
     let revolver_stop = MenuItem::with_id(app, "revolver_stop", "Stop Revolver", false, None::<&str>)?;
     let typing_stop = MenuItem::with_id(app, "typing_stop", "Stop Typing", false, None::<&str>)?;
-    let config_open = MenuItem::with_id(app, "config_open", "Edit Config…", true, None::<&str>)?;
+    let about = MenuItem::with_id(app, "about", "About Stashling", true, None::<&str>)?;
+    let settings = MenuItem::with_id(app, "settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
     let cli_install = MenuItem::with_id(app, "cli_install", "Install Command Line Tool…", true, None::<&str>)?;
-    let config_reload = MenuItem::with_id(app, "config_reload", "Reload Config", true, None::<&str>)?;
-    let login = CheckMenuItem::with_id(
-        app,
-        "login_toggle",
-        "Launch at Login",
-        true,
-        login_item::is_enabled(),
-        None::<&str>,
-    )?;
-    let accessibility = MenuItem::with_id(
-        app,
-        "accessibility",
-        "Accessibility Permission…",
-        true,
-        None::<&str>,
-    )?;
     let licenses = MenuItem::with_id(app, "licenses", "Third-Party Licenses…", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Stashling", true, None::<&str>)?;
     let sep = || PredefinedMenuItem::separator(app);
     let menu = Menu::with_items(
         app,
         &[
+            &about,
+            &licenses,
+            &sep()?,
             &show,
             &sep()?,
             &buffer,
@@ -1470,19 +1695,14 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             &revolver_stop,
             &typing_stop,
             &sep()?,
-            &config_open,
+            &settings,
             &cli_install,
-            &config_reload,
-            &login,
-            &accessibility,
             &sep()?,
-            &licenses,
             &quit,
         ],
     )?;
     app.manage(TrayItems {
         buffer: buffer.clone(),
-        login: login.clone(),
         revolver_stop: revolver_stop.clone(),
         typing_stop: typing_stop.clone(),
     });
@@ -1491,28 +1711,10 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .icon(tauri::include_image!("icons/tray-template.png"))
         .icon_as_template(true)
         .menu(&menu)
-        // The user can change Login Items in System Settings at any time; refresh the
-        // check when the pointer reaches the icon, before the menu opens.
-        .on_tray_icon_event(|tray, event| {
-            if let TrayIconEvent::Enter { .. } = event {
-                sync_login_check(tray.app_handle());
-            }
-        })
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show_panel(app),
-            "login_toggle" => {
-                // Registered but turned off in System Settings: only the user can allow
-                // it there, and unregistering here would not help.
-                if login_item::requires_approval() {
-                    login_item::open_login_items_settings();
-                } else if let Err(e) = login_item::set_enabled(!login_item::is_enabled()) {
-                    show_dialog(&format!("Could not change Launch at Login: {e}"));
-                } else if login_item::requires_approval() {
-                    login_item::open_login_items_settings();
-                }
-                // The menu toggles the check on click; show what the OS actually has.
-                sync_login_check(app);
-            }
+            "about" => open_settings_pane(app, "about"),
+            "settings" => open_settings_pane(app, "general"),
             "buffer_toggle" => {
                 let on = !app.state::<AppState>().buffer_enabled.load(Ordering::SeqCst);
                 set_buffer_enabled(app, on);
@@ -1536,31 +1738,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                     let _ = app;
                 });
             }
-            "config_open" => {
-                let _ = std::process::Command::new("open")
-                    .arg("-t")
-                    .arg(config::config_path())
-                    .spawn();
-            }
-            "config_reload" => {
-                if let Err(e) = reload_config(app) {
-                    notify_error(app, e);
-                }
-            }
-            "accessibility" => {
-                if !pasteboard::accessibility_trusted(true) {
-                    let _ = std::process::Command::new("open")
-                        .arg("x-apple.systempreferences:com.apple.preference.security?Privacy_Accessibility")
-                        .spawn();
-                }
-            }
-            "licenses" => open_aux_window(
-                app,
-                "licenses".into(),
-                "/licenses".into(),
-                "Third-Party Licenses".into(),
-                (680.0, 600.0),
-            ),
+            "licenses" => open_licenses(app.clone()),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -1628,6 +1806,14 @@ fn main() -> std::process::ExitCode {
             buffer_copy,
             app_info,
             open_url,
+            open_licenses,
+            about_info,
+            settings_load,
+            settings_save,
+            settings_reload,
+            settings_open_file,
+            login_set,
+            open_permission,
             chat_agent::agent_reset,
             chat_agent::agent_start,
             chat_agent::agent_respond,
