@@ -1308,23 +1308,32 @@ fn register_ocr_hotkey(app: &AppHandle) -> CmdResult<()> {
     Ok(())
 }
 
-/// Moves the history and OCR hotkeys to `cfg` as one change. The old keys are released first
-/// (the new history key may be the old OCR key), and when a new key cannot be registered the
-/// old ones are put back, so the keys in use always belong to one config.
+/// Moves the history, OCR and (while a revolver runs) revolver hotkeys to `cfg` as one change.
+/// The old keys are released first (the new history key may be the old OCR key), and when a
+/// new key cannot be registered the old ones are put back, so the keys in use always belong
+/// to one config.
 fn switch_hotkeys(app: &AppHandle, cfg: &config::Config) -> CmdResult<()> {
-    let main: Shortcut = cfg.hotkey.parse().map_err(|e| format!("hotkey {}: {e}", cfg.hotkey))?;
-    let ocr: Option<Shortcut> = match cfg.ocr_copy_enabled {
-        true => Some(
-            cfg.ocr_copy_hotkey
-                .parse()
-                .map_err(|e| format!("ocr_copy_hotkey {}: {e}", cfg.ocr_copy_hotkey))?,
-        ),
-        false => None,
+    let parse = |name: &str, spec: &str| -> CmdResult<Shortcut> {
+        spec.parse().map_err(|e| format!("{name} {spec}: {e}"))
     };
     let state = app.state::<AppState>();
     let mut hk = state.hotkeys.lock().unwrap();
-    let old = [hk.main, hk.ocr];
-    if old == [Some(main), ocr] {
+    let revolving = hk.revolver_next.is_some();
+    let new = [
+        Some(parse("hotkey", &cfg.hotkey)?),
+        cfg.ocr_copy_enabled
+            .then(|| parse("ocr_copy_hotkey", &cfg.ocr_copy_hotkey))
+            .transpose()?,
+        revolving
+            .then(|| parse("revolver_next_hotkey", &cfg.revolver_next_hotkey))
+            .transpose()?,
+        revolving
+            .then(|| parse("revolver_prev_hotkey", &cfg.revolver_prev_hotkey))
+            .transpose()?,
+    ];
+    let specs = [&cfg.hotkey, &cfg.ocr_copy_hotkey, &cfg.revolver_next_hotkey, &cfg.revolver_prev_hotkey];
+    let old = [hk.main, hk.ocr, hk.revolver_next, hk.revolver_prev];
+    if old == new {
         return Ok(());
     }
     let gs = app.global_shortcut();
@@ -1332,11 +1341,8 @@ fn switch_hotkeys(app: &AppHandle, cfg: &config::Config) -> CmdResult<()> {
         let _ = gs.unregister(*sc);
     }
     let mut registered = Vec::new();
-    for (sc, name, spec) in [
-        (Some(main), "hotkey", &cfg.hotkey),
-        (ocr, "ocr_copy_hotkey", &cfg.ocr_copy_hotkey),
-    ] {
-        let Some(sc) = sc else { continue };
+    for (sc, spec) in new.iter().zip(specs) {
+        let Some(sc) = *sc else { continue };
         if let Err(e) = gs.register(sc) {
             for done in registered {
                 let _ = gs.unregister(done);
@@ -1344,12 +1350,11 @@ fn switch_hotkeys(app: &AppHandle, cfg: &config::Config) -> CmdResult<()> {
             for sc in old.iter().flatten() {
                 let _ = gs.register(*sc);
             }
-            return Err(format!("{name} {spec}: {e}"));
+            return Err(format!("{spec}: {e}"));
         }
         registered.push(sc);
     }
-    hk.main = Some(main);
-    hk.ocr = ocr;
+    [hk.main, hk.ocr, hk.revolver_next, hk.revolver_prev] = new;
     Ok(())
 }
 
