@@ -20,6 +20,11 @@ hotkey: Alt+Command+V
 revolver_next_hotkey: Command+B
 revolver_prev_hotkey: Command+Shift+B
 
+# OCR copy: the hotkey lets you select an area of the screen and copies the text in it.
+# Needs the Screen Recording permission.
+ocr_copy_enabled: false
+ocr_copy_hotkey: Shift+Command+2
+
 # "Type" action: seconds to wait before typing (time to focus the target window),
 # and milliseconds per character. Slow links such as VNC may need a larger interval.
 type_delay_seconds: 3
@@ -70,6 +75,8 @@ pub struct Config {
     pub hotkey: String,
     pub revolver_next_hotkey: String,
     pub revolver_prev_hotkey: String,
+    pub ocr_copy_enabled: bool,
+    pub ocr_copy_hotkey: String,
     pub max_items: i64,
     pub type_delay_seconds: u64,
     pub type_interval_ms: u64,
@@ -85,6 +92,8 @@ impl Default for Config {
             hotkey: "Alt+Command+V".into(),
             revolver_next_hotkey: "Command+B".into(),
             revolver_prev_hotkey: "Command+Shift+B".into(),
+            ocr_copy_enabled: false,
+            ocr_copy_hotkey: "Shift+Command+2".into(),
             max_items: 2000,
             type_delay_seconds: 3,
             type_interval_ms: 100,
@@ -220,6 +229,7 @@ mod tests {
         let c = parse(DEFAULT_CONFIG).unwrap();
         // Assert
         assert_eq!(c.hotkey, "Alt+Command+V");
+        assert_eq!(c, Config { commands: c.commands.clone(), ai: c.ai.clone(), ..Config::default() });
         assert_eq!(c.commands.len(), 1);
         assert_eq!(c.ai.provider.as_deref(), Some("openai"));
         assert_eq!(c.config_override_command, None);

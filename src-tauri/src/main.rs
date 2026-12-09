@@ -12,6 +12,8 @@ mod licenses;
 mod login_item;
 #[cfg(target_os = "macos")]
 mod panel;
+#[cfg(target_os = "macos")]
+mod ocr;
 mod qr;
 #[cfg(target_os = "macos")]
 mod pasteboard;
@@ -47,11 +49,13 @@ const EVENT_BUFFER_CHANGED: &str = "buffer-changed";
 const EVENT_REVOLVER_CHANGED: &str = "revolver-changed";
 const KV_BUFFER: &str = "buffer";
 const KV_BUFFER_ENABLED: &str = "buffer_enabled";
+const OCR_CAPTURE_FILE: &str = "ocr-capture.png";
 
 struct Hotkeys {
     main: Option<Shortcut>,
     revolver_next: Option<Shortcut>,
     revolver_prev: Option<Shortcut>,
+    ocr: Option<Shortcut>,
 }
 
 struct AppState {
@@ -78,6 +82,8 @@ struct AppState {
     /// Set while the "Type" action runs; setting `typing_cancel` stops it.
     typing: AtomicBool,
     typing_cancel: std::sync::Arc<AtomicBool>,
+    /// Set from the OCR hotkey until the text is copied; a second press is ignored.
+    ocr_running: AtomicBool,
 }
 
 struct TrayItems {
@@ -1272,12 +1278,47 @@ fn register_main_hotkey(app: &AppHandle) -> CmdResult<()> {
     Ok(())
 }
 
+/// Registers, replaces or (when disabled) removes the OCR copy hotkey.
+fn register_ocr_hotkey(app: &AppHandle) -> CmdResult<()> {
+    let state = app.state::<AppState>();
+    let (enabled, spec) = {
+        let cfg = state.config.lock().unwrap();
+        (cfg.ocr_copy_enabled, cfg.ocr_copy_hotkey.clone())
+    };
+    let mut hk = state.hotkeys.lock().unwrap();
+    if !enabled {
+        if let Some(old) = hk.ocr.take() {
+            let _ = app.global_shortcut().unregister(old);
+        }
+        return Ok(());
+    }
+    let sc: Shortcut = spec
+        .parse()
+        .map_err(|e| format!("ocr_copy_hotkey {spec}: {e}"))?;
+    if hk.ocr == Some(sc) {
+        return Ok(());
+    }
+    app.global_shortcut()
+        .register(sc)
+        .map_err(|e| format!("ocr_copy_hotkey {spec}: {e}"))?;
+    if let Some(old) = hk.ocr.replace(sc) {
+        let _ = app.global_shortcut().unregister(old);
+    }
+    Ok(())
+}
+
 fn reload_config(app: &AppHandle) -> CmdResult<()> {
     let state = app.state::<AppState>();
     let cfg = config::load(&config::config_path())?;
     *state.config.lock().unwrap() = cfg;
     *state.resolved_config.lock().unwrap() = None;
-    register_main_hotkey(app)
+    let mut main = register_main_hotkey(app);
+    let ocr = register_ocr_hotkey(app);
+    // The new main key may have been held by the old OCR key, which is released only now.
+    if main.is_err() && ocr.is_ok() {
+        main = register_main_hotkey(app);
+    }
+    main.and(ocr)
 }
 
 fn notify_error(app: &AppHandle, message: String) {
@@ -1287,21 +1328,85 @@ fn notify_error(app: &AppHandle, message: String) {
 
 fn on_shortcut(app: &AppHandle, shortcut: Shortcut) {
     let state = app.state::<AppState>();
-    let (is_main, is_next, is_prev) = {
+    let (is_main, is_next, is_prev, is_ocr) = {
         let hk = state.hotkeys.lock().unwrap();
         (
             hk.main == Some(shortcut),
             hk.revolver_next == Some(shortcut),
             hk.revolver_prev == Some(shortcut),
+            hk.ocr == Some(shortcut),
         )
     };
     if is_main {
         toggle_panel(app);
+    } else if is_ocr {
+        ocr_copy(app);
     } else if is_next {
         revolver_step(app, true);
     } else if is_prev {
         revolver_step(app, false);
     }
+}
+
+/// A Notification Center banner, for results of actions that open no window.
+fn show_notification(message: &str) {
+    eprintln!("stashling: {message}");
+    let _ = std::process::Command::new("/usr/bin/osascript")
+        .arg("-e")
+        .arg("on run argv\ndisplay notification (item 1 of argv) with title \"Stashling\"\nend run")
+        .arg(message)
+        .status();
+}
+
+struct ClearOnDrop<'a>(&'a AtomicBool);
+
+impl Drop for ClearOnDrop<'_> {
+    fn drop(&mut self) {
+        self.0.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Runs on the shortcut handler's own thread; `screencapture -i` and the
+/// notification block it, not the main thread.
+fn ocr_copy(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    if state.ocr_running.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    let result = {
+        let _running = ClearOnDrop(&state.ocr_running);
+        ocr_copy_inner(app)
+    };
+    match result {
+        // The text itself is not shown: it may be a password that was on screen,
+        // and banners stay in Notification Center.
+        Ok(Some(chars)) => show_notification(&format!("Copied {chars} characters")),
+        Ok(None) => {}
+        Err(e) => show_notification(&e),
+    }
+}
+
+/// Returns the number of characters copied, or None when the selection was cancelled.
+fn ocr_copy_inner(app: &AppHandle) -> CmdResult<Option<usize>> {
+    if !ocr::screen_capture_allowed() {
+        return Err(
+            "Allow Stashling in System Settings › Privacy & Security › Screen Recording, then restart it"
+                .into(),
+        );
+    }
+    let state = app.state::<AppState>();
+    let Some(lines) = ocr::capture_text(&state.data_dir.join(OCR_CAPTURE_FILE))? else {
+        return Ok(None);
+    };
+    let text = lines.join("\n");
+    if text.trim().is_empty() {
+        return Err("No text found in the selected area".into());
+    }
+    let chars = text.chars().count();
+    let content = Content::Text(text);
+    write_clipboard(&state, &content)?;
+    record(app, content);
+    Ok(Some(chars))
 }
 
 /// A modal alert from a menu bar action, where no window is open to show a notice.
@@ -1537,6 +1642,8 @@ fn main() -> std::process::ExitCode {
             let _ = std::fs::write(data_dir.join(cli::PID_FILE), std::process::id().to_string());
             let images_dir = data_dir.join("images");
             std::fs::create_dir_all(&images_dir)?;
+            // Left behind if the app quit during an OCR copy.
+            let _ = std::fs::remove_file(data_dir.join(OCR_CAPTURE_FILE));
             let store = Store::open(&data_dir.join("history.sqlite3"))
                 .map_err(|e| format!("cannot open history database: {e}"))?;
             let buffer = store.kv_get(KV_BUFFER).ok().flatten().unwrap_or_default();
@@ -1565,12 +1672,14 @@ fn main() -> std::process::ExitCode {
                     main: None,
                     revolver_next: None,
                     revolver_prev: None,
+                    ocr: None,
                 }),
                 panel: AtomicBool::new(false),
                 has_key: AtomicBool::new(false),
                 paste_target_pid: AtomicI32::new(-1),
                 typing: AtomicBool::new(false),
                 typing_cancel: std::sync::Arc::new(AtomicBool::new(false)),
+                ocr_running: AtomicBool::new(false),
             });
 
             #[cfg(target_os = "macos")]
@@ -1586,6 +1695,10 @@ fn main() -> std::process::ExitCode {
                 notify_error(app.handle(), e);
             }
             if let Err(e) = register_main_hotkey(app.handle()) {
+                notify_error(app.handle(), e);
+                show_panel(app.handle());
+            }
+            if let Err(e) = register_ocr_hotkey(app.handle()) {
                 notify_error(app.handle(), e);
                 show_panel(app.handle());
             }
@@ -1636,6 +1749,10 @@ fn main() -> std::process::ExitCode {
             if let tauri::RunEvent::Exit = event {
                 if let Some(dir) = cli::data_dir() {
                     let _ = std::fs::remove_file(dir.join(cli::PID_FILE));
+                }
+                ocr::stop_capture();
+                if let Some(state) = app.try_state::<AppState>() {
+                    let _ = std::fs::remove_file(state.data_dir.join(OCR_CAPTURE_FILE));
                 }
                 // Leaving agents to a later SIGKILL could strand the commands they run.
                 app.state::<chat_agent::Agents>().stop_all_and_wait();
