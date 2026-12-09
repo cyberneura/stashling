@@ -25,6 +25,7 @@ src-tauri/src/
   config.rs               ~/.config/stashling/config.yaml と config_override_command
   ai.rs                   OpenAI / Anthropic 呼び出し (API キーは WebView に渡さない)
   text_tools.rs           分割・reflow (home-files/rust/reflow-clipboard-text の移植)・日本語判定
+  ocr.rs                  OCR コピー (`screencapture -i` で範囲を選ばせ、Vision (objc2-vision) で文字を読む)
   qr.rs                   QR コードの SVG (非 ASCII は UTF-8 ECI + バイトモード。`QrCode::new` は日本語を Kanji モードにして化ける)
   revolver.rs             clipboard-revolver (エントリを順番にコピー)
   keytype.rs              1 文字ずつキー入力する Type 機能 (pbtype の移植。US 配列のキーコード表)
@@ -69,6 +70,10 @@ skills/stashling/         エージェントスキル (~/.claude/skills/stashlin
 - Type (⌨) は ASCII (キーボードの文字) だけの項目に出す。カウントダウンの間に入力先を前面に出してもらい、
   その時の前面のアプリへ打つ (宛先は確かめない)。Shift を先に押して長めに保持し、キーのイベントにも Shift フラグを
   立てる (遅い VNC で大文字が小文字になるのを防ぐ。pbtype と同じ)
+- OCR コピーは config.yaml の `ocr_copy_enabled` で有効にし、`ocr_copy_hotkey` (既定 ⇧⌘2) で起動する。
+  Vision は swift スクリプトではなく objc2-vision で直接呼ぶ (Command Line Tools が不要で、常駐プロセスなので
+  2 回目以降はモデルの読み込みが済んで速い)。読んだ文字はクリップボードと履歴に入れ、通知には文字数だけを出す
+  (画面上のパスワードが通知センターに残らないように)。画面収録の許可が無いと壁紙しか写らないので、撮る前に確かめる
 - CLI には履歴を読み出すコマンドを作らない (パスワードも入っているので、エージェントに読ませない)
 - `config_override_command` は AI 機能を初めて使う時にだけ実行する (起動時に 1Password を叩かない)
 

@@ -2,6 +2,7 @@
   import { onMount, tick } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import { convertFileSrc } from '@tauri-apps/api/core';
+  import { getCurrentWindow } from '@tauri-apps/api/window';
   import { tooltip } from './tooltip';
   import { api, errorText, formatHotkey, isTypeable, relativeTime, type CommandOutput, type Item, type UserCommand } from './api';
 
@@ -40,6 +41,8 @@
   let transforming = $state<string | null>(null);
   let qr = $state<string | null>(null);
   let qrCloseEl: HTMLButtonElement | undefined = $state();
+  /** Bumped by closeQr, so a QR still being made is not shown after the dialog was closed. */
+  let qrGen = 0;
   /** Text not yet stored, per item. A failed save stays here and is retried. */
   const unsaved = new Map<number, { text: string; seq: number; failed?: boolean }>();
   let saveTimer: ReturnType<typeof setTimeout> | undefined;
@@ -222,10 +225,10 @@
       listen('history-changed', () => load(true, true)),
       listen('panel-shown', async () => {
         panelGen++;
+        closeQr();
         editorEl?.blur();
         await flushSave();
         draft = null;
-        qr = null;
         query = '';
         selected = 0;
         menu = null;
@@ -240,6 +243,11 @@
       listen('buffer-changed', () => api.bufferGet().then((b) => (bufferOn = b.enabled))),
       listen<string | null>('revolver-changed', (e) => (revolver = e.payload)),
       listen<string>('notice', (e) => showNotice(e.payload, true)),
+      getCurrentWindow().onFocusChanged(async ({ payload: focused }) => {
+        // macOS delivers focus events late; trust the current state (as main.rs does).
+        if (focused || (await getCurrentWindow().isFocused())) return;
+        closeQr();
+      }),
     ];
     return () => unlisten.forEach((p) => p.then((f) => f()));
   });
@@ -296,10 +304,15 @@
     }
   }
 
+  function closeQr() {
+    qrGen++;
+    qr = null;
+  }
+
   async function showQr(item: Item) {
-    const gen = panelGen;
+    const gen = ++qrGen;
     const svg = await run(item.id, () => api.qrCodeSvg(item.id));
-    if (svg && gen === panelGen) {
+    if (svg && gen === qrGen) {
       qr = svg;
       await tick();
       qrCloseEl?.focus();
@@ -421,7 +434,7 @@
   async function runCommand(item: Item, index: number) {
     const r = await run(item.id, () => api.runCommand(item.id, index, commands[index].name));
     if (r) {
-      qr = null;
+      closeQr();
       output = r;
     }
   }
@@ -448,7 +461,7 @@
     if (e.isComposing) return;
     if (qr && e.key === 'Escape') {
       e.preventDefault();
-      qr = null;
+      closeQr();
       return;
     }
     if (e.target === editorEl) {
@@ -465,7 +478,10 @@
       if (output) output = null;
       else if (menu) menu = null;
       else if (checkedIds.length > 0) clearChecked();
-      else flushSave().then(() => api.closePanel());
+      else {
+        closeQr();
+        flushSave().then(() => api.closePanel());
+      }
       return;
     }
     if (output || qr) return;
@@ -817,10 +833,10 @@
   </div>
 
   {#if qr}
-    <div class="absolute inset-0 z-50 flex items-center justify-center bg-black/60 p-6" onclick={() => (qr = null)} role="presentation">
+    <div class="absolute inset-0 z-50 flex items-center justify-center bg-black/60 p-6" onclick={closeQr} role="presentation">
       <div class="flex flex-col items-center gap-3 rounded-lg border border-zinc-600 bg-zinc-900 p-4 shadow-2xl" onclick={(e) => e.stopPropagation()} role="dialog" tabindex="-1" onkeydown={() => {}}>
         <div class="rounded bg-white p-1 [&>svg]:block [&>svg]:max-h-[60vh] [&>svg]:w-auto">{@html qr}</div>
-        <button bind:this={qrCloseEl} class="btn" onclick={() => (qr = null)}>Close</button>
+        <button bind:this={qrCloseEl} class="btn" onclick={closeQr}>Close</button>
       </div>
     </div>
   {/if}
