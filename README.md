@@ -60,6 +60,11 @@ certificate and notarized by Apple. Requires macOS 13 or later.
   Palette and Paste all. Only rows shown in the list stay selected (a search clears the others). Esc clears the
   selection.
 
+- **OCR copy**: turn on `ocr_copy_enabled` in `config.yaml`, then press ⇧⌘2 (`ocr_copy_hotkey`) from any app and
+  select an area of the screen (Space picks a window, Esc cancels). The text in it (Japanese and English) is copied
+  and added to the history. The notification shows only the number of characters, and the captured image is
+  deleted right away. Screen Recording permission is required.
+
 - **Copy buffer**: turn on "Save copies to the copy buffer" (menu bar or the panel header). Every text you copy is
   appended to the buffer, one per line. Open the buffer window to edit it, copy it all, or export it to a file.
 
@@ -116,6 +121,9 @@ Pasting is done by sending ⌘V to the frontmost app, which needs **Accessibilit
 (System Settings → Privacy & Security → Accessibility). Without it, Stashling copies the item and tells you to paste
 yourself. The menu bar item "Accessibility Permission…" opens the setting.
 
+OCR copy needs **Screen Recording** permission (System Settings → Privacy & Security → Screen Recording). macOS asks
+the first time you use it; restart Stashling after allowing it.
+
 ## Configuration
 
 `~/.config/stashling/config.yaml` is created on first launch. Edit it from the menu bar ("Edit Config…") and choose
@@ -125,6 +133,8 @@ yourself. The menu bar item "Accessibility Permission…" opens the setting.
 hotkey: Alt+Command+V
 revolver_next_hotkey: Command+B       # registered only while the revolver runs
 revolver_prev_hotkey: Command+Shift+B
+ocr_copy_enabled: false               # OCR copy (needs Screen Recording permission)
+ocr_copy_hotkey: Shift+Command+2
 max_items: 2000
 type_delay_seconds: 3                 # countdown before typing (at least 1)
 type_interval_ms: 100                 # per character; raise it for slow VNC links
