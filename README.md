@@ -60,7 +60,7 @@ certificate and notarized by Apple. Requires macOS 13 or later.
   Palette and Paste all. Only rows shown in the list stay selected (a search clears the others). Esc clears the
   selection.
 
-- **OCR copy**: turn on `ocr_copy_enabled` in `config.yaml`, then press ⇧⌘2 (`ocr_copy_hotkey`) from any app and
+- **OCR copy**: turn it on in Settings (or `ocr_copy_enabled` in `config.yaml`), then press ⇧⌘2 (`ocr_copy_hotkey`) from any app and
   select an area of the screen (Space picks a window, Esc cancels). The text in it (Japanese and English) is copied
   and added to the history. The notification shows only the number of characters, and the captured image is
   deleted right away. Screen Recording permission is required.
@@ -119,15 +119,20 @@ The chat window talks to an AI CLI on your Mac:
 
 Pasting is done by sending ⌘V to the frontmost app, which needs **Accessibility** permission
 (System Settings → Privacy & Security → Accessibility). Without it, Stashling copies the item and tells you to paste
-yourself. The menu bar item "Accessibility Permission…" opens the setting.
+yourself. Settings → Permissions shows whether Accessibility and Screen Recording are allowed and opens each setting.
 
 OCR copy needs **Screen Recording** permission (System Settings → Privacy & Security → Screen Recording). macOS asks
 the first time you use it; restart Stashling after allowing it.
 
 ## Configuration
 
-`~/.config/stashling/config.yaml` is created on first launch. Edit it from the menu bar ("Edit Config…") and choose
-"Reload Config".
+Open **Settings…** (⌘,) from the menu bar. The Settings window edits `~/.config/stashling/config.yaml` (created on
+first launch) and keeps your comments: only the lines of the values you changed are rewritten (the `commands` list
+is written anew when you change it; comments after its last entry are kept). Launch at Login is
+there too. **About Stashling** in the menu bar opens its About pane.
+
+The API key and `config_override_command` are not shown in the window; set them in the file. After editing the file
+by hand, press **Reload** in Settings → General. The keys:
 
 ```yaml
 hotkey: Alt+Command+V

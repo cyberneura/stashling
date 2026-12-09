@@ -19,6 +19,31 @@ export type BufferState = { text: string; enabled: boolean };
 export type BufferSave = { status: 'saved'; text: string } | { status: 'conflict'; current: string };
 export type ToolsMode = 'revolver' | 'palette';
 export type ToolsState = { mode: ToolsMode | ''; entries: string[]; labels: (string | null)[]; generation: number; index: number | null };
+export type SettingsForm = {
+  hotkey: string;
+  maxItems: number;
+  ocrCopyEnabled: boolean;
+  ocrCopyHotkey: string;
+  typeDelaySeconds: number;
+  typeIntervalMs: number;
+  revolverNextHotkey: string;
+  revolverPrevHotkey: string;
+  aiProvider: string;
+  aiModel: string;
+  aiTranslateTo: string;
+  commands: UserCommand[];
+};
+export type LoginStatus = { enabled: boolean; requiresApproval: boolean };
+export type SettingsPage = {
+  form: SettingsForm;
+  revision: string;
+  error: string | null;
+  configPath: string;
+  login: LoginStatus;
+  permissions: { accessibility: boolean; screenRecording: boolean };
+};
+export type SaveResult = { page: SettingsPage; problem: string | null };
+export type AboutInfo = { version: string; builtAt: number; zone: string | null };
 export type AppInfo = { hotkey: string; revolverNextHotkey: string; revolverPrevHotkey: string; accessibility: boolean; version: string };
 
 export const api = {
@@ -37,6 +62,14 @@ export const api = {
   qrCodeSvg: (id: number) => invoke<string>('qr_code_svg', { id }),
   translateItem: (id: number) => invoke<Item>('translate_item', { id }),
   chatItem: (id: number) => invoke<void>('chat_item', { id }),
+  settingsLoad: () => invoke<SettingsPage>('settings_load'),
+  settingsSave: (form: SettingsForm, revision: string) => invoke<SaveResult>('settings_save', { form, revision }),
+  settingsReload: () => invoke<SaveResult>('settings_reload'),
+  settingsOpenFile: () => invoke<void>('settings_open_file'),
+  loginSet: (enabled: boolean) => invoke<LoginStatus>('login_set', { enabled }),
+  openPermission: (kind: 'accessibility' | 'screen_recording') => invoke<void>('open_permission', { kind }),
+  aboutInfo: () => invoke<AboutInfo>('about_info'),
+  openLicenses: () => invoke<void>('open_licenses'),
   listCommands: () => invoke<UserCommand[]>('list_commands'),
   runCommand: (id: number, index: number, name: string) =>
     invoke<CommandOutput>('run_command', { id, index, name }),

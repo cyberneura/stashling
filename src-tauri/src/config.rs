@@ -11,7 +11,7 @@ use std::io::Read;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
-pub const DEFAULT_CONFIG: &str = r#"# Stashling configuration. Reload from the menu bar after editing.
+pub const DEFAULT_CONFIG: &str = r#"# Stashling configuration. After editing it by hand, press Reload in Settings > General.
 
 # Global hotkey that shows the history.
 hotkey: Alt+Command+V
@@ -125,16 +125,64 @@ pub fn ensure_file(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Replaces the file through a temporary file and rename, so a crash never leaves half a
+/// config. A symlinked config (dotfiles) is written where the link points, keeping the link.
+/// The file may hold an API key, so the temporary file starts owner-only and then takes the
+/// original file's mode (a new file stays owner-only).
+pub fn write(path: &Path, text: &str) -> Result<(), String> {
+    use std::io::Write;
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mode = std::fs::metadata(&target).map_or(0o600, |m| m.permissions().mode() & 0o777);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.subsec_nanos());
+    let tmp = target.with_extension(format!("yaml.{}-{nanos}.tmp", std::process::id()));
+    let written = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .mode(0o600)
+        .open(&tmp)
+        .and_then(|mut f| {
+            f.write_all(text.as_bytes())?;
+            f.sync_all()?;
+            f.set_permissions(std::fs::Permissions::from_mode(mode))
+        })
+        .and_then(|()| std::fs::rename(&tmp, &target));
+    written.map_err(|e| {
+        let _ = std::fs::remove_file(&tmp);
+        format!("Cannot write {}: {e}", target.display())
+    })
+}
+
+/// The file's text; a missing file reads as empty. Other failures (permissions, not UTF-8)
+/// are errors, so that a file that could not be read is never taken for an empty one.
+pub fn read(path: &Path) -> Result<String, String> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => Ok(text),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(String::new()),
+        Err(e) => Err(format!("Cannot read {}: {e}", path.display())),
+    }
+}
+
+/// serde's messages quote the offending value, which can be an API key, and these errors are
+/// shown in windows; keep only where the problem is.
+fn yaml_error(source: &str, e: &serde_yaml::Error) -> String {
+    match e.location() {
+        Some(at) => format!("{source}: invalid value at line {}, column {}", at.line(), at.column()),
+        None => format!("{source}: invalid YAML"),
+    }
+}
+
 pub fn parse(text: &str) -> Result<Config, String> {
     if text.trim().is_empty() {
         return Ok(Config::default());
     }
-    serde_yaml::from_str(text).map_err(|e| format!("config.yaml: {e}"))
+    serde_yaml::from_str(text).map_err(|e| yaml_error("config.yaml", &e))
 }
 
 pub fn load(path: &Path) -> Result<Config, String> {
-    let text = std::fs::read_to_string(path).unwrap_or_default();
-    parse(&text)
+    parse(&read(path)?)
 }
 
 /// Deep-merges `over` into `base` (mappings merge, everything else replaces).
@@ -206,7 +254,7 @@ pub fn load_with_override(path: &Path) -> Result<Config, String> {
     let mut doc: Value = if text.trim().is_empty() {
         Value::Mapping(Mapping::new())
     } else {
-        serde_yaml::from_str(&text).map_err(|e| format!("config.yaml: {e}"))?
+        serde_yaml::from_str(&text).map_err(|e| yaml_error("config.yaml", &e))?
     };
     let cmd = parse(&text)?.config_override_command;
     if let Some(cmd) = cmd.filter(|c| !c.trim().is_empty()) {
@@ -216,7 +264,7 @@ pub fn load_with_override(path: &Path) -> Result<Config, String> {
             .map_err(|_| "config_override_command printed invalid YAML".to_string())?;
         merge(&mut doc, over);
     }
-    serde_yaml::from_value(doc).map_err(|e| format!("config: {e}"))
+    serde_yaml::from_value(doc).map_err(|e| yaml_error("config", &e))
 }
 
 #[cfg(test)]
@@ -265,6 +313,67 @@ mod tests {
         // Assert
         assert!(r.unwrap_err().contains("timed out"));
         assert!(started.elapsed() < Duration::from_secs(3));
+    }
+
+    #[test]
+    fn parse_errors_do_not_quote_the_value() {
+        // Act
+        let e = parse("ai:\n  api_key sk-secret-value\n").unwrap_err();
+        // Assert
+        assert!(!e.contains("sk-secret"), "{e}");
+        assert!(e.contains("line"), "{e}");
+    }
+
+    #[test]
+    fn write_keeps_an_owner_only_mode() {
+        // Arrange
+        use std::os::unix::fs::PermissionsExt;
+        let dir = std::env::temp_dir().join(format!("stashling-mode-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, "old").unwrap();
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // Act
+        write(&path, "new").unwrap();
+        // Assert
+        let mode = std::fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600);
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1, "no temporary file left");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn unreadable_file_is_an_error_and_missing_file_is_empty() {
+        // Arrange
+        let dir = std::env::temp_dir().join(format!("stashling-read-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let bad = dir.join("utf16.yaml");
+        std::fs::write(&bad, [0xff, 0xfe, 0x68, 0x00]).unwrap();
+        // Act
+        let missing = read(&dir.join("none.yaml"));
+        let unreadable = read(&bad);
+        // Assert
+        assert_eq!(missing.unwrap(), "");
+        assert!(unreadable.is_err());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn write_replaces_the_file_behind_a_symlink_and_keeps_the_link() {
+        // Arrange
+        let dir = std::env::temp_dir().join(format!("stashling-config-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let real = dir.join("real.yaml");
+        let link = dir.join("config.yaml");
+        std::fs::write(&real, "old").unwrap();
+        let _ = std::fs::remove_file(&link);
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        // Act
+        write(&link, "new").unwrap();
+        // Assert
+        assert!(std::fs::symlink_metadata(&link).unwrap().file_type().is_symlink());
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), "new");
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
