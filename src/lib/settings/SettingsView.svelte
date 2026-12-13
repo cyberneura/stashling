@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isWindows, modKey, trayName } from '../platform';
   import { onMount, untrack } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -12,7 +13,9 @@
   }
   let { initialPane }: Props = $props();
 
-  const panes = [
+  // OCR copy and commands exist only on macOS, and Windows asks for no permissions.
+  const MAC_ONLY = ['ocr', 'commands', 'permissions'];
+  const allPanes = [
     { value: 'general', label: 'General', icon: 'bi-gear' },
     { value: 'ocr', label: 'OCR Copy', icon: 'bi-textarea-t' },
     { value: 'type', label: 'Type & Revolver', icon: 'bi-keyboard' },
@@ -21,7 +24,8 @@
     { value: 'permissions', label: 'Permissions', icon: 'bi-shield-check' },
     { value: 'about', label: 'About', icon: 'bi-info-circle' },
   ] as const;
-  type Pane = (typeof panes)[number]['value'];
+  type Pane = (typeof allPanes)[number]['value'];
+  const panes = allPanes.filter((p) => !isWindows || !MAC_ONLY.includes(p.value));
   const isPane = (v: string): v is Pane => panes.some((p) => p.value === v);
 
   // Later switches arrive as `settings-pane` events; the route only picks the first pane.
@@ -123,7 +127,7 @@
   });
 
   function onKeydown(e: KeyboardEvent) {
-    if (!e.metaKey) return;
+    if (!modKey(e)) return;
     const k = e.key.toLowerCase();
     if (k === 's') {
       e.preventDefault();
@@ -320,7 +324,7 @@
                 Version {about.version}<br />{builtLine(about.builtAt, about.zone)}
               </p>
             {/if}
-            <p class="text-xs text-zinc-500">Clipboard history in the macOS menu bar</p>
+            <p class="text-xs text-zinc-500">Clipboard history in the {isWindows ? `Windows ${trayName}` : `macOS ${trayName}`}</p>
             <div class="mt-3 flex gap-2">
               <button class="btn" onclick={() => api.openUrl('https://www.cyberneura.com/app/stashling')}>Website</button>
               <button class="btn" onclick={() => api.openLicenses()}>Third-Party Licenses</button>

@@ -1,6 +1,7 @@
 # Stashling
 
-A clipboard history app that lives in the macOS menu bar.
+A clipboard history app that lives in the macOS menu bar (and, with fewer features, in the Windows notification
+area; see [Windows](#windows)).
 Press **⌥⌘V** to open the history, then click an item (or press ↵) to paste it into the app you were using.
 
 Website: https://www.cyberneura.com/app/stashling
@@ -14,6 +15,8 @@ brew install --cask cyberneura/tap/stashling
 Or download `Stashling_<version>_universal.dmg` (Apple Silicon + Intel) from the
 [Releases page](https://github.com/cyberneura/stashling/releases/latest). It is signed with a Developer ID
 certificate and notarized by Apple. Requires macOS 13 or later.
+
+For Windows, download `Stashling_<version>_x64-setup.exe` from the same page.
 
 ## Features
 
@@ -67,6 +70,32 @@ certificate and notarized by Apple. Requires macOS 13 or later.
 
 - **Copy buffer**: turn on "Save copies to the copy buffer" (menu bar or the panel header). Every text you copy is
   appended to the buffer, one per line. Open the buffer window to edit it, copy it all, or export it to a file.
+
+## Windows
+
+The Windows version (64-bit Windows 10 and 11) has the history, search, editing, split, 2D code, translate and Smart
+join, Type, Revolver, Palette, the copy buffer, Settings and Launch at Login. The rest of this README describes
+macOS; on Windows these differ:
+
+- The installer is not code-signed, so SmartScreen warns on first run ("More info" → "Run anyway"). It installs for
+  the current user into `%LOCALAPPDATA%\Stashling` and needs no administrator rights.
+- The history hotkey is **Ctrl+Alt+V**, the revolver keys are Ctrl+B and Ctrl+Shift+B, and the shortcuts in the
+  windows use Ctrl where macOS uses ⌘ (Ctrl+↵ copies, Ctrl+1–9 pastes the n-th item, and so on).
+- The icon is in the notification area: a left click opens the history, a right click the menu. Countdown and
+  revolver status are shown in the icon's tooltip, as a Windows tray icon has no title.
+- The history panel is an ordinary window that takes the focus; when you choose an item, Stashling brings the
+  previous window back to the front and sends Ctrl+V. No permission is needed, but Windows does not let an app
+  send keys to a window that runs as administrator, so there Stashling only copies.
+- Copies marked with `ExcludeClipboardContentFromMonitorProcessing`, `CanIncludeInClipboardHistory` = 0 or
+  `Clipboard Viewer Ignore` (what password managers set on Windows) are not recorded.
+- Type uses the active keyboard layout (on macOS the US layout).
+- Data is in `%APPDATA%\com.cyberneura.stashling\`, the configuration in `%USERPROFILE%\.config\stashling\config.yaml`.
+- Launch at Login is the `Stashling` value in the user's `Run` registry key.
+- Not available on Windows: **OCR copy**, the **AI chat**, **Run a command** (`commands` in `config.yaml`),
+  `config_override_command` (set the API key in `config.yaml` or in `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`), the
+  Permissions pane, and "Install Command Line Tool…". The command line itself works: run
+  `%LOCALAPPDATA%\Stashling\stashling.exe add "some text"`. A terminal does not wait for it, so its message can
+  appear after the next prompt.
 
 ## Command line
 
@@ -166,7 +195,7 @@ Commands run with `/bin/zsh -lc`, time out after 60 seconds, and their output ca
 
 ## Development
 
-Requirements: macOS 13+, Rust, Node.js 22.12+, pnpm.
+Requirements: macOS 13+ (or Windows 10+ with the MSVC build tools), Rust, Node.js 22.12+, pnpm.
 
 ```sh
 git submodule update --init
@@ -181,6 +210,11 @@ pnpm local-deploy                  # build, sign, notarize and install to /Appli
 The development binary and the installed app are different programs for macOS, so each needs its own
 Accessibility permission.
 
+On Windows, `pnpm tauri build --bundles nsis` writes the installer to
+`src-tauri/target/release/bundle/nsis/`. Code for one platform lives in its own file where it can
+(`pasteboard.rs` / `pasteboard_win.rs`, `login_item.rs` / `login_item_win.rs`, `ocr.rs` / `ocr_unsupported.rs`),
+with the same functions on both sides.
+
 ## Release
 
 Releases are built on GitHub Actions (`.github/workflows/release.yml`) and published as a GitHub Release.
@@ -194,9 +228,9 @@ pnpm release minor    # 0.7.0 -> 0.8.0
 ```
 
 The script needs a clean `main` in sync with `origin/main`. It bumps the version, pushes the commit, follows the
-run that push started, and checks that the Release was published. The workflow tests, builds a universal dmg
-(the app and the dmg are Developer ID signed, notarized and stapled) into a draft Release, and publishes it only
-when everything succeeded; a missing signing secret fails the build up front. The cask in
+run that push started, and checks that the Release was published. The workflow tests on macOS and Windows,
+builds a universal dmg (the app and the dmg are Developer ID signed, notarized and stapled) and a Windows NSIS
+installer (not code-signed) into a draft Release, and publishes it only when both are there; a missing signing secret fails the build up front. The cask in
 [cyberneura/homebrew-tap](https://github.com/cyberneura/homebrew-tap) follows the latest Release on its own (the
 tap checks every hour).
 
@@ -207,7 +241,7 @@ MIT. See [LICENSE](LICENSE).
 ## Third-party licenses
 
 [`THIRD-PARTY-NOTICES.txt`](THIRD-PARTY-NOTICES.txt) lists the licenses of the libraries bundled into the app:
-the Rust crates compiled into the macOS binary, SQLite (built from source by `rusqlite`), and what vite bundles
+the Rust crates compiled into the macOS and Windows binaries, SQLite (built from source by `rusqlite`), and what vite bundles
 into the web view (`dependencies` in `package.json`, the Svelte runtime, Tailwind CSS, Bootstrap Icons and the
 chat engine submodule). It is compiled into the app and shown by "Third-Party Licenses…" in the menu bar menu
 and by `stashling --license`. Regenerate it after adding or updating a dependency:

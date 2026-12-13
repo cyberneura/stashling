@@ -1,6 +1,6 @@
 # cargo-about configuration, read by scripts/generate-third-party-notices.sh.
 # Only crates that end up in the distributed app: build- and test-only dependencies and crates for
-# targets that are not distributed (only macOS is) are left out.
+# targets that are not distributed (macOS and 64-bit Windows are) are left out.
 accepted = [
     "MIT",
     "Apache-2.0",
@@ -22,7 +22,7 @@ accepted = [
 ]
 ignore-build-dependencies = true
 ignore-dev-dependencies = true
-targets = ["aarch64-apple-darwin", "x86_64-apple-darwin"]
+targets = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-pc-windows-msvc"]
 workarounds = ["ring", "rustls"]
 
 # Keeps stashling itself (publish = false) out of the list. It would also drop vendored path or git

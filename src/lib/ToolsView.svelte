@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { isWindows, modKey } from './platform';
   import { onMount } from 'svelte';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { listen } from '@tauri-apps/api/event';
@@ -6,7 +7,7 @@
   import { tooltip } from './tooltip';
 
   let tools = $state<ToolsState>({ mode: '', entries: [], labels: [], generation: 0, index: null });
-  let hotkeys = $state({ next: '⌘B', prev: '⌘⇧B' });
+  let hotkeys = $state(isWindows ? { next: 'Ctrl+B', prev: 'Ctrl+Shift+B' } : { next: '⌘B', prev: '⌘⇧B' });
   let revolverOn = $state(false);
   let message = $state<{ text: string; error: boolean } | null>(null);
   let copied = $state<number | null>(null);
@@ -58,7 +59,7 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
-    if (e.metaKey && e.key.toLowerCase() === 'w') {
+    if (modKey(e) && e.key.toLowerCase() === 'w') {
       e.preventDefault();
       getCurrentWindow().close();
     }

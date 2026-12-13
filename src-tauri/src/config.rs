@@ -7,9 +7,7 @@
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 use std::path::{Path, PathBuf};
-use std::io::Read;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 pub const DEFAULT_CONFIG: &str = r#"# Stashling configuration. After editing it by hand, press Reload in Settings > General.
 
@@ -86,14 +84,38 @@ pub struct Config {
     pub config_override_command: Option<String>,
 }
 
+/// A default hotkey for this platform. On Windows `Command` is the Windows key, which the
+/// system keeps for its own shortcuts, so Control takes its place.
+fn default_hotkey(spec: &str) -> String {
+    if cfg!(windows) {
+        spec.replace("Command", "Control")
+    } else {
+        spec.to_string()
+    }
+}
+
+/// `DEFAULT_CONFIG` with this platform's default hotkeys.
+pub fn default_config() -> String {
+    if !cfg!(windows) {
+        return DEFAULT_CONFIG.to_string();
+    }
+    DEFAULT_CONFIG
+        .split_inclusive('\n')
+        .map(|line| match line.split_once("hotkey: ") {
+            Some((key, spec)) if !key.starts_with('#') => format!("{key}hotkey: {}", default_hotkey(spec)),
+            _ => line.to_string(),
+        })
+        .collect()
+}
+
 impl Default for Config {
     fn default() -> Self {
         Self {
-            hotkey: "Alt+Command+V".into(),
-            revolver_next_hotkey: "Command+B".into(),
-            revolver_prev_hotkey: "Command+Shift+B".into(),
+            hotkey: default_hotkey("Alt+Command+V"),
+            revolver_next_hotkey: default_hotkey("Command+B"),
+            revolver_prev_hotkey: default_hotkey("Command+Shift+B"),
             ocr_copy_enabled: false,
-            ocr_copy_hotkey: "Shift+Command+2".into(),
+            ocr_copy_hotkey: default_hotkey("Shift+Command+2"),
             max_items: 2000,
             type_delay_seconds: 3,
             type_interval_ms: 100,
@@ -107,7 +129,8 @@ impl Default for Config {
 pub fn config_dir() -> PathBuf {
     std::env::home_dir()
         .unwrap_or_else(|| PathBuf::from("/tmp"))
-        .join(".config/stashling")
+        .join(".config")
+        .join("stashling")
 }
 
 pub fn config_path() -> PathBuf {
@@ -120,7 +143,7 @@ pub fn ensure_file(path: &Path) -> std::io::Result<()> {
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
-        std::fs::write(path, DEFAULT_CONFIG)?;
+        std::fs::write(path, default_config())?;
     }
     Ok(())
 }
@@ -131,22 +154,28 @@ pub fn ensure_file(path: &Path) -> std::io::Result<()> {
 /// original file's mode (a new file stays owner-only).
 pub fn write(path: &Path, text: &str) -> Result<(), String> {
     use std::io::Write;
+    #[cfg(unix)]
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    #[cfg(unix)]
     let mode = std::fs::metadata(&target).map_or(0o600, |m| m.permissions().mode() & 0o777);
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0, |d| d.subsec_nanos());
     let tmp = target.with_extension(format!("yaml.{}-{nanos}.tmp", std::process::id()));
-    let written = std::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // Windows has no modes: the file takes the ACL of its folder in the user's profile.
+    #[cfg(unix)]
+    options.mode(0o600);
+    let written = options
         .open(&tmp)
         .and_then(|mut f| {
             f.write_all(text.as_bytes())?;
             f.sync_all()?;
-            f.set_permissions(std::fs::Permissions::from_mode(mode))
+            #[cfg(unix)]
+            f.set_permissions(std::fs::Permissions::from_mode(mode))?;
+            Ok(())
         })
         .and_then(|()| std::fs::rename(&tmp, &target));
     written.map_err(|e| {
@@ -205,9 +234,19 @@ pub fn merge(base: &mut Value, over: Value) {
 /// Long enough for a 1Password approval prompt.
 const OVERRIDE_TIMEOUT: Duration = Duration::from_secs(120);
 
+/// There is no login shell to run the command with on Windows.
+#[cfg(not(unix))]
+fn run_with_timeout(_cmd: &str, _timeout: Duration) -> Result<Vec<u8>, String> {
+    Err("config_override_command is not supported on Windows; set the key in config.yaml or the environment".into())
+}
+
 /// Runs `cmd` with zsh and returns stdout. stderr is not returned because
 /// secret managers may print sensitive details there.
+#[cfg(unix)]
 fn run_with_timeout(cmd: &str, timeout: Duration) -> Result<Vec<u8>, String> {
+    use std::io::Read;
+    use std::process::{Command, Stdio};
+    use std::time::Instant;
     let mut child = Command::new("/bin/zsh")
         .arg("-lc")
         .arg(cmd)
@@ -270,6 +309,8 @@ pub fn load_with_override(path: &Path) -> Result<Config, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(unix)]
+    use std::time::Instant;
 
     #[test]
     fn default_config_text_parses_with_example_command() {
@@ -277,7 +318,8 @@ mod tests {
         let c = parse(DEFAULT_CONFIG).unwrap();
         // Assert
         assert_eq!(c.hotkey, "Alt+Command+V");
-        assert_eq!(c, Config { commands: c.commands.clone(), ai: c.ai.clone(), ..Config::default() });
+        let platform = parse(&default_config()).unwrap();
+        assert_eq!(platform, Config { commands: c.commands.clone(), ai: c.ai.clone(), ..Config::default() });
         assert_eq!(c.commands.len(), 1);
         assert_eq!(c.ai.provider.as_deref(), Some("openai"));
         assert_eq!(c.config_override_command, None);
@@ -289,10 +331,11 @@ mod tests {
         let c = parse("max_items: 10\n").unwrap();
         // Assert
         assert_eq!(c.max_items, 10);
-        assert_eq!(c.hotkey, "Alt+Command+V");
+        assert_eq!(c.hotkey, Config::default().hotkey);
         assert!(c.commands.is_empty());
     }
 
+    #[cfg(unix)]
     #[test]
     fn override_command_output_is_returned_and_failure_hides_stderr() {
         // Act
@@ -305,6 +348,7 @@ mod tests {
         assert!(!msg.contains("secret-token"));
     }
 
+    #[cfg(unix)]
     #[test]
     fn override_command_is_killed_after_timeout() {
         // Act
@@ -316,6 +360,33 @@ mod tests {
     }
 
     #[test]
+    fn default_config_uses_hotkeys_the_platform_can_register() {
+        // Act
+        let text = default_config();
+        let c = parse(&text).unwrap();
+        // Assert
+        assert_eq!(text.lines().count(), DEFAULT_CONFIG.lines().count());
+        let expected = if cfg!(windows) { "Alt+Control+V" } else { "Alt+Command+V" };
+        assert_eq!(c.hotkey, expected);
+        assert_eq!(c.commands.len(), 1);
+    }
+
+    #[test]
+    fn write_replaces_an_existing_file_and_leaves_no_temporary_file() {
+        // Arrange
+        let dir = std::env::temp_dir().join(format!("stashling-write-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.yaml");
+        std::fs::write(&path, "old").unwrap();
+        // Act
+        write(&path, "new").unwrap();
+        // Assert
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "new");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
     fn parse_errors_do_not_quote_the_value() {
         // Act
         let e = parse("ai:\n  api_key sk-secret-value\n").unwrap_err();
@@ -324,6 +395,7 @@ mod tests {
         assert!(e.contains("line"), "{e}");
     }
 
+    #[cfg(unix)]
     #[test]
     fn write_keeps_an_owner_only_mode() {
         // Arrange
@@ -358,6 +430,7 @@ mod tests {
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
+    #[cfg(unix)]
     #[test]
     fn write_replaces_the_file_behind_a_symlink_and_keeps_the_link() {
         // Arrange

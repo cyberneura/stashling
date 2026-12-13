@@ -29,8 +29,23 @@ The app picks the request up within a second; if it is not running, when it star
 ";
 
 /// Data directory of the app (Tauri's app_data_dir for this identifier).
+#[cfg(not(windows))]
 pub fn data_dir() -> Option<PathBuf> {
     std::env::home_dir().map(|h| h.join("Library/Application Support/com.cyberneura.stashling"))
+}
+
+#[cfg(windows)]
+pub fn data_dir() -> Option<PathBuf> {
+    std::env::var_os("APPDATA").map(|roaming| PathBuf::from(roaming).join("com.cyberneura.stashling"))
+}
+
+/// The release build is a GUI program, which starts without the terminal's output streams;
+/// this connects them so the command's messages show up. Redirected streams stay as they are.
+#[cfg(windows)]
+fn attach_console() {
+    use windows_sys::Win32::System::Console::{AttachConsole, ATTACH_PARENT_PROCESS};
+    // SAFETY: no pointers are involved; failing (no parent console) leaves the process as it was.
+    unsafe { AttachConsole(ATTACH_PARENT_PROCESS) };
 }
 
 /// Writes the license text to stdout. `print!` would panic on a closed pipe; a reader that
@@ -53,6 +68,8 @@ fn print_license() -> ExitCode {
 /// Handles the command line. None means "no command: start the app".
 pub fn run(args: &[String]) -> Option<ExitCode> {
     let first = args.first()?;
+    #[cfg(windows)]
+    attach_console();
     let result = match first.as_str() {
         "-h" | "--help" | "help" => {
             print!("{HELP}");
@@ -233,8 +250,30 @@ fn app_running(dir: &Path) -> bool {
     let Ok(pid) = text.trim().parse::<i32>() else {
         return false;
     };
+    pid > 0 && process_alive(pid)
+}
+
+#[cfg(unix)]
+fn process_alive(pid: i32) -> bool {
     // SAFETY: signal 0 only checks that the process exists.
-    pid > 0 && unsafe { libc::kill(pid, 0) } == 0
+    unsafe { libc::kill(pid, 0) == 0 }
+}
+
+#[cfg(windows)]
+fn process_alive(pid: i32) -> bool {
+    use windows_sys::Win32::Foundation::{CloseHandle, STILL_ACTIVE};
+    use windows_sys::Win32::System::Threading::{GetExitCodeProcess, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
+    // SAFETY: the handle is checked before use and closed; `code` outlives the call.
+    unsafe {
+        let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid as u32);
+        if handle.is_null() {
+            return false;
+        }
+        let mut code = 0u32;
+        let known = GetExitCodeProcess(handle, &mut code) != 0;
+        CloseHandle(handle);
+        known && code == STILL_ACTIVE as u32
+    }
 }
 
 #[cfg(test)]

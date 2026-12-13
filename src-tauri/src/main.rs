@@ -4,6 +4,7 @@ mod about;
 mod ai;
 mod chat_agent;
 mod cli;
+#[cfg(target_os = "macos")]
 mod cli_install;
 mod inbox;
 mod config;
@@ -11,12 +12,21 @@ mod keytype;
 mod licenses;
 #[cfg(target_os = "macos")]
 mod login_item;
+#[cfg(windows)]
+#[path = "login_item_win.rs"]
+mod login_item;
 #[cfg(target_os = "macos")]
 mod panel;
 #[cfg(target_os = "macos")]
 mod ocr;
+#[cfg(not(target_os = "macos"))]
+#[path = "ocr_unsupported.rs"]
+mod ocr;
 mod qr;
 #[cfg(target_os = "macos")]
+mod pasteboard;
+#[cfg(windows)]
+#[path = "pasteboard_win.rs"]
 mod pasteboard;
 mod revolver;
 mod settings;
@@ -35,8 +45,7 @@ use store::{Item, NewContent, Store};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
 use tauri::tray::TrayIconBuilder;
 use tauri::{
-    AppHandle, Emitter, LogicalPosition, Manager, State, WebviewUrl, WebviewWindow,
-    WebviewWindowBuilder, WindowEvent, Wry,
+    AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
 };
 use tauri_plugin_global_shortcut::{GlobalShortcutExt, Shortcut, ShortcutState};
 
@@ -485,11 +494,11 @@ fn finish_paste(app: &AppHandle, state: &AppState, count: isize, paste: bool) ->
         // Fallback for when the panel could not be made non-activating (see
         // panel::convert) and a click activated Stashling: hand activation back,
         // or the ⌘V would land in Stashling.
-        if pasteboard::frontmost_pid() == std::process::id() as i32 && target > 0 {
-            eprintln!("stashling: Stashling was frontmost; activating pid {target}");
+        if paste_target_lost_focus(target) && target > 0 {
+            eprintln!("stashling: the paste target was not frontmost; activating pid {target}");
             let _ = app.run_on_main_thread(move || {
                 // The user may have switched apps since the check above.
-                if pasteboard::frontmost_pid() == std::process::id() as i32 {
+                if paste_target_lost_focus(target) {
                     pasteboard::activate_pid(target);
                 }
             });
@@ -510,7 +519,7 @@ fn finish_paste(app: &AppHandle, state: &AppState, count: isize, paste: bool) ->
             );
             return;
         }
-        if let Err(e) = pasteboard::send_cmd_v() {
+        if let Err(e) = pasteboard::send_paste_shortcut() {
             eprintln!("stashling: paste failed: {e}");
         }
     });
@@ -518,6 +527,19 @@ fn finish_paste(app: &AppHandle, state: &AppState, count: isize, paste: bool) ->
         pasted: true,
         notice: None,
     })
+}
+
+/// Whether focus has to be handed back to the app with pid `target` before the paste keys.
+#[cfg(target_os = "macos")]
+fn paste_target_lost_focus(_target: i32) -> bool {
+    pasteboard::frontmost_pid() == std::process::id() as i32
+}
+
+/// The panel is an ordinary window on Windows and takes the focus itself; hiding it leaves
+/// the choice of the next foreground window to the system, which may pick another one.
+#[cfg(windows)]
+fn paste_target_lost_focus(target: i32) -> bool {
+    pasteboard::frontmost_pid() != target
 }
 
 #[tauri::command]
@@ -658,6 +680,9 @@ async fn translate_item(app: AppHandle, id: i64) -> CmdResult<Item> {
 
 #[tauri::command]
 fn chat_item(app: AppHandle, state: State<'_, AppState>, id: i64) -> CmdResult<()> {
+    if cfg!(windows) {
+        return Err("The AI chat is not available on Windows yet".into());
+    }
     load_text(&state, id)?;
     // An open chat window switches to the new item instead of opening a second
     // one: the agent processes report to a single window.
@@ -682,16 +707,51 @@ fn open_url(url: String) -> CmdResult<()> {
     if !["https://", "http://", "mailto:"].iter().any(|p| lower.starts_with(p)) {
         return Err("Only web and mail links can be opened".into());
     }
+    open_in_system(&url)
+}
+
+#[cfg(target_os = "macos")]
+fn open_in_system(target: &str) -> CmdResult<()> {
     std::process::Command::new("open")
         .arg("--")
-        .arg(&url)
+        .arg(target)
         .spawn()
         .map(|_| ())
         .map_err(err)
 }
 
+/// Through the shell API rather than `cmd /c start`, which would parse the link as a command line.
+#[cfg(windows)]
+fn open_in_system(target: &str) -> CmdResult<()> {
+    use windows_sys::Win32::UI::Shell::ShellExecuteW;
+    use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+    let wide = |text: &str| -> Vec<u16> { text.encode_utf16().chain(std::iter::once(0)).collect() };
+    let (verb, target) = (wide("open"), wide(target));
+    // SAFETY: both strings are NUL-terminated and live across the call.
+    let result = unsafe {
+        ShellExecuteW(
+            std::ptr::null_mut(),
+            verb.as_ptr(),
+            target.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            SW_SHOWNORMAL,
+        )
+    };
+    // ShellExecute reports success as a value above 32.
+    if result as usize > 32 {
+        Ok(())
+    } else {
+        Err("Windows could not open it".into())
+    }
+}
+
+/// Commands are shell scripts for zsh, so Windows offers none.
 #[tauri::command]
 fn list_commands(state: State<'_, AppState>) -> Vec<UserCommand> {
+    if cfg!(windows) {
+        return Vec::new();
+    }
     state.config.lock().unwrap().commands.clone()
 }
 
@@ -703,6 +763,7 @@ struct CommandOutput {
     code: Option<i32>,
 }
 
+#[cfg(unix)]
 fn command_script(command: &str) -> String {
     if command.contains("$1") {
         command.to_string()
@@ -711,6 +772,13 @@ fn command_script(command: &str) -> String {
     }
 }
 
+#[cfg(not(unix))]
+#[tauri::command]
+async fn run_command(_app: AppHandle, _id: i64, _index: usize, _name: String) -> CmdResult<CommandOutput> {
+    Err("Commands are not available on Windows yet".into())
+}
+
+#[cfg(unix)]
 #[tauri::command]
 async fn run_command(app: AppHandle, id: i64, index: usize, name: String) -> CmdResult<CommandOutput> {
     let state = app.state::<AppState>();
@@ -747,7 +815,13 @@ async fn run_command(app: AppHandle, id: i64, index: usize, name: String) -> Cmd
 
 fn set_tray_title(app: &AppHandle, title: Option<String>) {
     if let Some(tray) = app.tray_by_id("main") {
-        let _ = tray.set_title(title.as_deref());
+        // A Windows tray icon has no title; its tooltip carries the status instead.
+        if cfg!(windows) {
+            let tooltip = title.map_or("Stashling".to_string(), |t| format!("Stashling {t}"));
+            let _ = tray.set_tooltip(Some(tooltip));
+        } else {
+            let _ = tray.set_title(title.as_deref());
+        }
     }
 }
 
@@ -766,7 +840,8 @@ fn type_item(app: AppHandle, state: State<'_, AppState>, id: i64) -> CmdResult<(
         );
     }
     if state.typing.swap(true, Ordering::SeqCst) {
-        return Err("Already typing. Stop it from the menu bar first.".into());
+        let menu = if cfg!(windows) { "tray icon's menu" } else { "menu bar" };
+        return Err(format!("Already typing. Stop it from the {menu} first."));
     }
     state.typing_cancel.store(false, Ordering::SeqCst);
     let (delay, interval) = {
@@ -1068,6 +1143,27 @@ fn revolver_step(app: &AppHandle, forward: bool) {
 
 // ---------------------------------------------------------------- windows
 
+/// Windows reports the cursor and the monitors in the same physical pixels.
+#[cfg(windows)]
+fn position_panel(app: &AppHandle, window: &WebviewWindow) {
+    let (Ok(cursor), Ok(monitors)) = (app.cursor_position(), window.available_monitors()) else {
+        return;
+    };
+    let inside = |m: &&tauri::Monitor| {
+        let (p, z) = (m.position(), m.size());
+        let (x, y) = (cursor.x - f64::from(p.x), cursor.y - f64::from(p.y));
+        x >= 0.0 && x < f64::from(z.width) && y >= 0.0 && y < f64::from(z.height)
+    };
+    let Some(monitor) = monitors.iter().find(inside).or(monitors.first()) else {
+        return;
+    };
+    let (p, z, scale) = (monitor.position(), monitor.size(), monitor.scale_factor());
+    let x = f64::from(p.x) + (f64::from(z.width) - PANEL_SIZE.0 * scale) / 2.0;
+    let y = f64::from(p.y) + ((f64::from(z.height) - PANEL_SIZE.1 * scale) * 0.22).max(24.0 * scale);
+    let _ = window.set_position(tauri::PhysicalPosition::new(x.round() as i32, y.round() as i32));
+}
+
+#[cfg(target_os = "macos")]
 fn position_panel(app: &AppHandle, window: &WebviewWindow) {
     let Ok(cursor) = app.cursor_position() else {
         return;
@@ -1105,7 +1201,7 @@ fn position_panel(app: &AppHandle, window: &WebviewWindow) {
     if let Some((x, y, w, h)) = target {
         let px = x + (w - PANEL_SIZE.0) / 2.0;
         let py = y + ((h - PANEL_SIZE.1) * 0.22).max(24.0);
-        let _ = window.set_position(LogicalPosition::new(px, py));
+        let _ = window.set_position(tauri::LogicalPosition::new(px, py));
     }
 }
 
@@ -1124,8 +1220,8 @@ fn show_panel_on_main(app: &AppHandle) {
     state
         .paste_target_pid
         .store(pasteboard::frontmost_pid(), Ordering::SeqCst);
-    #[cfg(target_os = "macos")]
     if state.panel.load(Ordering::SeqCst) {
+        #[cfg(target_os = "macos")]
         if let Ok(ns_window) = window.ns_window() {
             // SAFETY: converted at startup; this runs on the main thread.
             unsafe { panel::show(ns_window) };
@@ -1279,12 +1375,17 @@ fn register_main_hotkey(app: &AppHandle) -> CmdResult<()> {
     Ok(())
 }
 
+/// OCR copy exists only on macOS; elsewhere its hotkey is left free for other apps.
+fn ocr_copy_enabled(cfg: &Config) -> bool {
+    cfg!(target_os = "macos") && cfg.ocr_copy_enabled
+}
+
 /// Registers, replaces or (when disabled) removes the OCR copy hotkey.
 fn register_ocr_hotkey(app: &AppHandle) -> CmdResult<()> {
     let state = app.state::<AppState>();
     let (enabled, spec) = {
         let cfg = state.config.lock().unwrap();
-        (cfg.ocr_copy_enabled, cfg.ocr_copy_hotkey.clone())
+        (ocr_copy_enabled(&cfg), cfg.ocr_copy_hotkey.clone())
     };
     let mut hk = state.hotkeys.lock().unwrap();
     if !enabled {
@@ -1321,7 +1422,7 @@ fn switch_hotkeys(app: &AppHandle, cfg: &config::Config) -> CmdResult<()> {
     let revolving = hk.revolver_next.is_some();
     let new = [
         Some(parse("hotkey", &cfg.hotkey)?),
-        cfg.ocr_copy_enabled
+        ocr_copy_enabled(cfg)
             .then(|| parse("ocr_copy_hotkey", &cfg.ocr_copy_hotkey))
             .transpose()?,
         revolving
@@ -1401,6 +1502,7 @@ fn on_shortcut(app: &AppHandle, shortcut: Shortcut) {
 /// A Notification Center banner, for results of actions that open no window.
 fn show_notification(message: &str) {
     eprintln!("stashling: {message}");
+    #[cfg(target_os = "macos")]
     let _ = std::process::Command::new("/usr/bin/osascript")
         .arg("-e")
         .arg("on run argv\ndisplay notification (item 1 of argv) with title \"Stashling\"\nend run")
@@ -1611,8 +1713,11 @@ fn settings_reload(app: AppHandle) -> SaveResult {
 fn settings_open_file() -> CmdResult<()> {
     let path = config::config_path();
     config::ensure_file(&path).map_err(err)?;
-    std::process::Command::new("open")
-        .arg("-t")
+    // Windows has no default editor for .yaml files, so the shell would ask which app to use.
+    let mut editor = std::process::Command::new(if cfg!(windows) { "notepad.exe" } else { "open" });
+    #[cfg(not(windows))]
+    editor.arg("-t");
+    editor
         .arg(path)
         .spawn()
         .map(|_| ())
@@ -1633,6 +1738,14 @@ fn login_set(enabled: bool) -> CmdResult<LoginStatus> {
     Ok(login_status())
 }
 
+/// Windows asks for neither permission, so there is nothing to open.
+#[cfg(not(target_os = "macos"))]
+#[tauri::command]
+fn open_permission(_kind: String) -> CmdResult<()> {
+    Ok(())
+}
+
+#[cfg(target_os = "macos")]
 #[tauri::command]
 fn open_permission(kind: String) -> CmdResult<()> {
     let pane = match kind.as_str() {
@@ -1658,6 +1771,7 @@ fn open_permission(kind: String) -> CmdResult<()> {
 }
 
 /// A modal alert from a menu bar action, where no window is open to show a notice.
+#[cfg(target_os = "macos")]
 fn show_dialog(message: &str) {
     eprintln!("stashling: {message}");
     let _ = std::process::Command::new("/usr/bin/osascript")
@@ -1683,6 +1797,8 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let typing_stop = MenuItem::with_id(app, "typing_stop", "Stop Typing", false, None::<&str>)?;
     let about = MenuItem::with_id(app, "about", "About Stashling", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
+    // The link in /usr/local/bin is a macOS convention; on Windows the installed exe is the command.
+    #[cfg(target_os = "macos")]
     let cli_install = MenuItem::with_id(app, "cli_install", "Install Command Line Tool…", true, None::<&str>)?;
     let licenses = MenuItem::with_id(app, "licenses", "Third-Party Licenses…", true, None::<&str>)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Stashling", true, None::<&str>)?;
@@ -1701,6 +1817,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             &typing_stop,
             &sep()?,
             &settings,
+            #[cfg(target_os = "macos")]
             &cli_install,
             &sep()?,
             &quit,
@@ -1711,10 +1828,24 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         revolver_stop: revolver_stop.clone(),
         typing_stop: typing_stop.clone(),
     });
-    TrayIconBuilder::with_id("main")
-        .tooltip("Stashling")
+    // The template image is black on transparent for the macOS menu bar, which would
+    // vanish on a dark Windows taskbar.
+    #[cfg(target_os = "macos")]
+    let tray = TrayIconBuilder::with_id("main")
         .icon(tauri::include_image!("icons/tray-template.png"))
-        .icon_as_template(true)
+        .icon_as_template(true);
+    // A left click opens the history, as tray icons on Windows do; the menu is on the right button.
+    #[cfg(not(target_os = "macos"))]
+    let tray = TrayIconBuilder::with_id("main")
+        .icon(tauri::include_image!("icons/32x32.png"))
+        .show_menu_on_left_click(false)
+        .on_tray_icon_event(|tray, event| {
+            use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
+            if let TrayIconEvent::Click { button: MouseButton::Left, button_state: MouseButtonState::Up, .. } = event {
+                show_panel(tray.app_handle());
+            }
+        });
+    tray.tooltip("Stashling")
         .menu(&menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show_panel(app),
@@ -1731,6 +1862,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                     .typing_cancel
                     .store(true, Ordering::SeqCst);
             }
+            #[cfg(target_os = "macos")]
             "cli_install" => {
                 // The admin prompt blocks; keep it off the main thread.
                 let app = app.clone();
@@ -1952,7 +2084,7 @@ fn main() -> std::process::ExitCode {
     std::process::ExitCode::SUCCESS
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

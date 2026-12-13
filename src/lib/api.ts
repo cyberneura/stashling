@@ -1,4 +1,5 @@
 import { invoke } from '@tauri-apps/api/core';
+import { isWindows } from './platform';
 
 export type Item = {
   id: number;
@@ -96,13 +97,16 @@ export const api = {
   openUrl: (url: string) => invoke<void>('open_url', { url }),
 };
 
-/** `Alt+Command+V` → `⌥⌘V`. */
-export function formatHotkey(spec: string): string {
-  const map: Record<string, string> = { alt: '⌥', option: '⌥', command: '⌘', cmd: '⌘', super: '⌘', shift: '⇧', control: '⌃', ctrl: '⌃' };
+const MAC_KEYS: Record<string, string> = { alt: '⌥', option: '⌥', command: '⌘', cmd: '⌘', super: '⌘', shift: '⇧', control: '⌃', ctrl: '⌃' };
+const WINDOWS_KEYS: Record<string, string> = { alt: 'Alt', option: 'Alt', command: 'Win', cmd: 'Win', super: 'Win', shift: 'Shift', control: 'Ctrl', ctrl: 'Ctrl' };
+
+/** `Alt+Command+V` → `⌥⌘V` on macOS; `Alt+Control+V` → `Alt+Ctrl+V` on Windows. */
+export function formatHotkey(spec: string, windows = isWindows): string {
+  const map = windows ? WINDOWS_KEYS : MAC_KEYS;
   return spec
     .split('+')
     .map((k) => map[k.trim().toLowerCase()] ?? k.trim().toUpperCase())
-    .join('');
+    .join(windows ? '+' : '');
 }
 
 /** Text made only of keys on a US keyboard; mirrors `keytype::typeable` in Rust. */

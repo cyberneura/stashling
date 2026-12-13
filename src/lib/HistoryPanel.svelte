@@ -4,6 +4,7 @@
   import { convertFileSrc } from '@tauri-apps/api/core';
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { tooltip } from './tooltip';
+  import { isWindows, modKey, modLabel } from './platform';
   import { api, errorText, formatHotkey, isTypeable, relativeTime, type CommandOutput, type Item, type UserCommand } from './api';
 
   const PAGE = 100;
@@ -25,7 +26,7 @@
   let checked = $state<Set<number>>(new Set());
   /** Ids the Delete button was armed for; a second click deletes exactly these. */
   let armedDelete = $state<number[] | null>(null);
-  let revolverKeys = $state('⌘B / ⌘⇧B');
+  let revolverKeys = $state(isWindows ? 'Ctrl+B / Ctrl+Shift+B' : '⌘B / ⌘⇧B');
   const checkedIds = $derived(items.filter((i) => checked.has(i.id)).map((i) => i.id));
   const confirmDelete = $derived(
     armedDelete !== null && armedDelete.join(',') === checkedIds.join(',')
@@ -499,17 +500,17 @@
       scrollSelectedIntoView();
     } else if (e.key === 'Enter' && item) {
       e.preventDefault();
-      paste(item, !e.metaKey);
-    } else if (e.metaKey && /^[1-9]$/.test(e.key)) {
+      paste(item, !modKey(e));
+    } else if (modKey(e) && /^[1-9]$/.test(e.key)) {
       const target = items[Number(e.key) - 1];
       if (target) {
         e.preventDefault();
         paste(target);
       }
-    } else if (e.metaKey && e.key === 'Backspace' && item) {
+    } else if (modKey(e) && e.key === 'Backspace' && item) {
       e.preventDefault();
       remove(item);
-    } else if (e.metaKey && e.key.toLowerCase() === 'e' && item?.kind === 'text') {
+    } else if (modKey(e) && e.key.toLowerCase() === 'e' && item?.kind === 'text') {
       e.preventDefault();
       focusEditor();
     }
@@ -712,9 +713,11 @@
           <!-- hover actions -->
           <div class="hover-menu absolute right-2 bottom-1.5 z-10 gap-1.5" onclick={(e) => e.stopPropagation()} role="presentation">
             {#if item.kind === 'text'}
-              <button class="fn hover:bg-green-400!" use:tooltip={"Run a command with this text"} aria-label="Run a command with this text" onclick={(e) => openMenu(e, item, 'command')}>
-                <i class="bi bi-terminal"></i>
-              </button>
+              {#if !isWindows}
+                <button class="fn hover:bg-green-400!" use:tooltip={"Run a command with this text"} aria-label="Run a command with this text" onclick={(e) => openMenu(e, item, 'command')}>
+                  <i class="bi bi-terminal"></i>
+                </button>
+              {/if}
               <button class="fn hover:bg-violet-400!" use:tooltip={"Split"} aria-label="Split" onclick={(e) => openMenu(e, item, 'split')}>
                 <i class="bi bi-scissors"></i>
               </button>
@@ -729,11 +732,13 @@
               <button class="fn ai hover:bg-yellow-300!" use:tooltip={"Translate (sends the text to the AI provider)"} aria-label="Translate (sends the text to the AI provider)" onclick={() => translate(item)}>
                 <i class="bi bi-translate"></i><span class="ai-mark">AI</span>
               </button>
-              <button class="fn ai hover:bg-indigo-300!" use:tooltip={"Chat with AI about this text (Claude Code / Codex / fm)"} aria-label="Chat with AI about this text (Claude Code / Codex / fm)" onclick={() => chat(item)}>
-                <i class="bi bi-chat-dots"></i><span class="ai-mark">AI</span>
-              </button>
+              {#if !isWindows}
+                <button class="fn ai hover:bg-indigo-300!" use:tooltip={"Chat with AI about this text (Claude Code / Codex / fm)"} aria-label="Chat with AI about this text (Claude Code / Codex / fm)" onclick={() => chat(item)}>
+                  <i class="bi bi-chat-dots"></i><span class="ai-mark">AI</span>
+                </button>
+              {/if}
             {/if}
-            <button class="fn hover:bg-red-400!" use:tooltip={"Delete (⌘⌫)"} aria-label="Delete (⌘⌫)" onclick={() => remove(item)}>
+            <button class="fn hover:bg-red-400!" use:tooltip={`Delete (${modLabel('⌫')})`} aria-label={`Delete (${modLabel('⌫')})`} onclick={() => remove(item)}>
               <i class="bi bi-trash"></i>
             </button>
           </div>
@@ -827,7 +832,7 @@
     {#if notice}
       <span class={notice.error ? 'text-red-400' : 'text-emerald-400'}>{notice.text}</span>
     {:else}
-      <span>↵ paste</span><span>⌘↵ copy</span><span>⌘1–9 quick paste</span><span>⌘E edit</span><span>⌘⌫ delete</span>
+      <span>↵ paste</span><span>{modLabel('↵')} copy</span><span>{modLabel('1–9')} quick paste</span><span>{modLabel('E')} edit</span><span>{modLabel('⌫')} delete</span>
       <span class="ml-auto">{formatHotkey(hotkey)}</span>
     {/if}
   </div>

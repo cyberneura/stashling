@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { modKey } from '../platform';
   import { onMount } from 'svelte';
   import { invoke } from '@tauri-apps/api/core';
   import { listen } from '@tauri-apps/api/event';
@@ -104,7 +105,7 @@
   function keydown(event: KeyboardEvent) {
     // WebKit reports keyCode 229 for the key that commits an IME conversion.
     if (composing || event.isComposing || event.keyCode === 229) return;
-    if (event.key === 'Enter' && event.metaKey && !event.shiftKey && !event.altKey && !event.repeat) {
+    if (event.key === 'Enter' && modKey(event) && !event.shiftKey && !event.altKey && !event.repeat) {
       event.preventDefault();
       submit();
     }

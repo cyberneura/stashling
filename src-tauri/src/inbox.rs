@@ -76,6 +76,13 @@ pub fn write_request(data_dir: &Path, request: &Request) -> Result<PathBuf, Stri
 }
 
 /// The requests share the clipboard history's sensitivity: only the user may read them.
+#[cfg(not(unix))]
+fn create_private_dir(dir: &Path) -> Result<(), String> {
+    // %APPDATA% is already readable only by the user (and administrators).
+    fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))
+}
+
+#[cfg(unix)]
 fn create_private_dir(dir: &Path) -> Result<(), String> {
     use std::os::unix::fs::DirBuilderExt;
     use std::os::unix::fs::PermissionsExt;
@@ -91,13 +98,11 @@ fn create_private_dir(dir: &Path) -> Result<(), String> {
 
 fn write_private(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
     use std::io::Write;
-    use std::os::unix::fs::OpenOptionsExt;
-    let mut file = fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .mode(0o600)
-        .open(path)?;
-    file.write_all(bytes)
+    let mut options = fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options.open(path)?.write_all(bytes)
 }
 
 /// Pending request files, oldest first.
@@ -217,6 +222,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn fifos_are_refused_without_blocking() {
         // Arrange
@@ -231,6 +237,7 @@ mod tests {
         let _ = fs::remove_dir_all(&dir);
     }
 
+    #[cfg(unix)]
     #[test]
     fn requests_are_private_to_the_user() {
         use std::os::unix::fs::PermissionsExt;

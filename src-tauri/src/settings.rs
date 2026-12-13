@@ -8,7 +8,7 @@
 //! is written (a layout this editor does not understand, such as a block scalar, is never
 //! corrupted).
 
-use crate::config::{self, Config, UserCommand, DEFAULT_CONFIG};
+use crate::config::{self, Config, UserCommand};
 use serde::{Deserialize, Serialize};
 use tauri_plugin_global_shortcut::Shortcut;
 
@@ -118,7 +118,8 @@ const LAYOUT_ERROR: &str =
 
 /// `source` with the keys that differ from `form` rewritten. An empty file starts from the defaults.
 pub fn apply(source: &str, form: &SettingsForm) -> Result<String, String> {
-    let base = if source.trim().is_empty() { DEFAULT_CONFIG } else { source };
+    let defaults = config::default_config();
+    let base = if source.trim().is_empty() { defaults.as_str() } else { source };
     let old = SettingsForm::from_config(&config::parse(base)?);
     let mut lines: Vec<String> = base.lines().map(str::to_string).collect();
 
@@ -352,6 +353,7 @@ fn set_commands(lines: &mut Vec<String>, commands: &[UserCommand]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::config::DEFAULT_CONFIG;
 
     fn form_of(text: &str) -> SettingsForm {
         SettingsForm::from_config(&config::parse(text).unwrap())

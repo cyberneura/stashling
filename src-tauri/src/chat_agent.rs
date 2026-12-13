@@ -781,7 +781,8 @@ pub async fn agent_stop(app: AppHandle, id: u32, generation: u64) -> Result<(), 
     Ok(())
 }
 
-#[cfg(test)]
+// The chat is off on Windows, and these start the processes through /bin/sh.
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

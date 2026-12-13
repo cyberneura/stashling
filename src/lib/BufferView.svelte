@@ -1,4 +1,5 @@
 <script lang="ts">
+  import { modKey, modLabel } from './platform';
   import { onMount } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import { getCurrentWindow } from '@tauri-apps/api/window';
@@ -99,10 +100,10 @@
   }
 
   function onKeydown(e: KeyboardEvent) {
-    if (e.metaKey && e.key.toLowerCase() === 's') {
+    if (modKey(e) && e.key.toLowerCase() === 's') {
       e.preventDefault();
       persist();
-    } else if (e.metaKey && e.key.toLowerCase() === 'w') {
+    } else if (modKey(e) && e.key.toLowerCase() === 'w') {
       e.preventDefault();
       getCurrentWindow().close();
     }
@@ -134,7 +135,7 @@
     {:else}
       <span>{text ? text.split('\n').length : 0} lines{dirty ? ' · modified' : ''}</span>
     {/if}
-    <span class="ml-auto">⌘S save</span>
+    <span class="ml-auto">{modLabel('S')} save</span>
     <button class="btn bg-sky-600! hover:bg-sky-500!" disabled={!dirty} onclick={() => persist()}>Save</button>
   </div>
 </div>
