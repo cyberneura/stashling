@@ -13,9 +13,11 @@ use std::time::{Duration, Instant};
 const KEY_HOLD: Duration = Duration::from_millis(50);
 /// Gap between Shift and the character key.
 const MODIFIER_GAP: Duration = Duration::from_millis(30);
+#[cfg(target_os = "macos")]
 const SHIFT: u16 = 56;
 
 /// macOS virtual key code (US layout) and whether Shift is needed.
+/// On Windows only the set of characters is used (`typeable`); the keys come from the active layout.
 pub fn key_for(c: char) -> Option<(u16, bool)> {
     let plain = |code| Some((code, false));
     let shifted = |code| Some((code, true));
@@ -151,6 +153,46 @@ fn type_char(c: char) -> Result<(), String> {
     Ok(())
 }
 
+/// The key for `c` on the active keyboard layout, and whether it needs Shift.
+#[cfg(windows)]
+fn windows_key(c: char) -> Result<(u16, bool), String> {
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::{VkKeyScanW, VK_RETURN, VK_TAB};
+    match c {
+        '\n' => return Ok((VK_RETURN, false)),
+        '\t' => return Ok((VK_TAB, false)),
+        _ => {}
+    }
+    // SAFETY: takes a UTF-16 unit and reads the thread's keyboard layout.
+    let scanned = unsafe { VkKeyScanW(c as u16) };
+    // The high byte holds the modifiers: 1 is Shift; Ctrl and Alt (AltGr) cannot be typed here.
+    let (key, modifiers) = (scanned & 0xff, scanned >> 8);
+    if scanned == -1 || modifiers & !1 != 0 {
+        return Err(format!("The keyboard layout has no plain key for {c:?}"));
+    }
+    Ok((key as u16, modifiers & 1 != 0))
+}
+
+#[cfg(windows)]
+fn type_char(c: char) -> Result<(), String> {
+    use crate::pasteboard::send_key;
+    use windows_sys::Win32::UI::Input::KeyboardAndMouse::VK_SHIFT;
+    let (key, shift) = windows_key(c)?;
+    if shift {
+        send_key(VK_SHIFT, true)?;
+        std::thread::sleep(MODIFIER_GAP);
+    }
+    // Shift and the key are released even when a step fails, so nothing stays held down.
+    let typed = send_key(key, true).map(|()| std::thread::sleep(KEY_HOLD));
+    let released = send_key(key, false);
+    let unshifted = if shift {
+        std::thread::sleep(MODIFIER_GAP);
+        send_key(VK_SHIFT, false)
+    } else {
+        Ok(())
+    };
+    typed.and(released).and(unshifted)
+}
+
 /// Sleeps for `duration` unless `cancel` is set first. Returns false when cancelled.
 pub fn wait(duration: Duration, cancel: &AtomicBool) -> bool {
     let deadline = Instant::now() + duration;
@@ -176,7 +218,6 @@ pub enum Typed {
 /// Types `text` (see `normalize`), one character per `interval`. Before each
 /// character `still_on_target` is asked, so keys stop as soon as the focus moves
 /// to another app (the rest of a password must not land in a chat box).
-#[cfg(target_os = "macos")]
 pub fn type_text(
     text: &str,
     interval: Duration,

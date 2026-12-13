@@ -65,6 +65,7 @@ pnpm exec vite build --sourcemap --outDir "$BUNDLE" --emptyOutDir --logLevel err
 {
   cargo metadata --manifest-path src-tauri/Cargo.toml --locked --format-version 1 --filter-platform aarch64-apple-darwin
   cargo metadata --manifest-path src-tauri/Cargo.toml --locked --format-version 1 --filter-platform x86_64-apple-darwin
+  cargo metadata --manifest-path src-tauri/Cargo.toml --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
 } > "$METADATA"
 
 {

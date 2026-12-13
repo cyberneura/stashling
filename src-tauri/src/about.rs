@@ -22,6 +22,14 @@ pub fn info(version: String) -> AboutInfo {
     }
 }
 
+/// The C runtime on Windows has no abbreviations (its names are like "Tokyo Standard Time"),
+/// so the page falls back to `Intl`.
+#[cfg(not(unix))]
+fn zone_abbreviation(_epoch: i64) -> Option<String> {
+    None
+}
+
+#[cfg(unix)]
 fn zone_abbreviation(epoch: i64) -> Option<String> {
     let time = epoch as libc::time_t;
     // SAFETY: `tm` is plain data for which all zeroes is valid, and `localtime_r` only writes to it.
@@ -35,7 +43,7 @@ fn zone_abbreviation(epoch: i64) -> Option<String> {
     (!name.is_empty()).then(|| name.to_string())
 }
 
-#[cfg(test)]
+#[cfg(all(test, unix))]
 mod tests {
     use super::*;
 

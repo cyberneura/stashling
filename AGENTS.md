@@ -1,6 +1,7 @@
 # Stashling
 
 macOS メニューバー常駐のクリップボード履歴アプリ。⌥⌘V で履歴パネルを出し、クリックで直前のアプリへ貼り付ける。
+Windows 版 (通知領域に常駐、Ctrl+Alt+V) もある。OCR コピー・AI チャット・コマンド実行は macOS のみ。
 
 ## 技術スタック
 
@@ -21,6 +22,7 @@ src-tauri/src/
   main.rs                 状態・Tauri コマンド・トレイ・ホットキー・ウインドウ制御・クリップボード監視スレッド
   store.rs                SQLite 永続化 (items / kv)。並び順は sort_key (REAL) の降順
   pasteboard.rs           NSPasteboard の読み書き、⌘V 送出 (CGEvent)、Accessibility 判定
+  pasteboard_win.rs       上の Windows 版 (同じ関数を持つ)。arboard で読み書き、SendInput で Ctrl+V、前面ウインドウの記憶と復帰
   panel.rs                メインウインドウを nonactivating NSPanel に差し替える (flintkey と同じ手法)
   config.rs               ~/.config/stashling/config.yaml と config_override_command
   ai.rs                   OpenAI / Anthropic 呼び出し (API キーは WebView に渡さない)
@@ -33,6 +35,8 @@ src-tauri/src/
   inbox.rs                CLI → アプリの受け渡し (アプリデータの inbox/ に JSON を置き、監視ループが拾って消す)
   cli_install.rs          /usr/local/bin/stashling へのリンク作成 (queryfolio の移植)
   login_item.rs           設定ウインドウの「Launch at Login」(SMAppService。状態は OS 側が持ち、アプリは保存しない)
+  login_item_win.rs       上の Windows 版 (HKCU の Run キー)
+  ocr_unsupported.rs      macOS 以外の ocr (何もしない。ホットキーを登録しないので呼ばれない)
   settings.rs             設定ウインドウのフォームと config.yaml への書き戻し (行単位の編集)
   about.rs                About ペインのバージョン・ビルド日時 (build.rs の STASHLING_BUILT_AT)・タイムゾーン略称
   licenses.rs             自身の LICENSE と THIRD-PARTY-NOTICES.txt を埋め込み、メニューの Third-Party Licenses… と `--license` で出す
@@ -40,6 +44,7 @@ src-tauri/src/
 src/lib/chat/             チャット画面 (ChatView / ChatLog / ChatQuestion) と会話の状態 (chat.svelte.ts)
 src/lib/ToolsView.svelte Tools ウインドウ (Revolver / Palette を切り替えて使い回す)
 src/lib/settings/         設定ウインドウ (SettingsView: General / OCR / Type & Revolver / AI / Commands / Permissions / About、HotkeyInput)
+src/lib/platform.ts       Windows 判定 (userAgent) と、ウインドウ内ショートカットの修飾キー (⌘ / Ctrl)
 src/lib/tooltip.ts        自作ツールチップ (`use:tooltip`)。title 属性は表示が遅いので使わない
 vendor/beckwell-ai-chat/  チャットエンジン (git submodule)。`$ai-chat/...` で import する
 skills/stashling/         エージェントスキル (~/.claude/skills/stashling からリンク)
@@ -85,6 +90,19 @@ skills/stashling/         エージェントスキル (~/.claude/skills/stashlin
 - CLI には履歴を読み出すコマンドを作らない (パスワードも入っているので、エージェントに読ませない)
 - `config_override_command` は AI 機能を初めて使う時にだけ実行する (起動時に 1Password を叩かない)
 
+## Windows
+
+- OS 依存のコードは `foo.rs` / `foo_win.rs` に分け、`main.rs` の `#[path]` で同じモジュール名に載せる。
+  呼ぶ側 (`main.rs`) に `cfg` を増やさないため、両方に同じ関数を置く
+- Windows には nonactivating panel が無い (`WS_EX_NOACTIVATE` のウインドウは検索欄にキー入力できない)。履歴パネルは
+  普通にフォーカスを取り、開く直前の前面ウインドウを `pasteboard_win` が覚えておいて、貼り付け時に
+  `SetForegroundWindow` で戻してから Ctrl+V を送る。管理者権限のウインドウには送れない (UIPI)
+- クリップボードの変更検知は `GetClipboardSequenceNumber` (macOS の `changeCount` と同じ使い方)
+- 既定のホットキーは `Command` を `Control` に読み替える (`config::default_config`)。Windows の `Command` は Windows キー
+- フロントエンドは `platform.ts` の `isWindows` で、Windows に無い機能 (OCR・チャット・コマンド・Permissions) を隠す
+- Windows の動作確認は実機で行う (macOS からはクロスビルドできない: rusqlite と ring が MSVC の C コンパイラを要る)。
+  `cargo test` と `pnpm tauri build --bundles nsis` を Windows 上で流す。CI の test ジョブは両 OS で走る
+
 ## AI チャット
 
 - beckwell-ai-chat は UI を持たないエンジン。Kayoiji の textpad (Rust の `agent.rs` と `src/lib/chat/*`) を移植した。
@@ -101,7 +119,7 @@ skills/stashling/         エージェントスキル (~/.claude/skills/stashlin
 ## リリース・ライセンス表記
 
 - main の `src-tauri/Cargo.toml` の version (package.json と一致させる) が未リリースなら、push で GitHub Actions が
-  ビルド・署名・公証して Release を公開する (`.github/workflows/release.yml`)。修正 PR でも version を上げてマージする
+  macOS の dmg (署名・公証) と Windows の NSIS インストーラー (署名なし) をビルドして Release を公開する (`.github/workflows/release.yml`)。修正 PR でも version を上げてマージする
 - 依存を足す・上げたら `pnpm notices` で THIRD-PARTY-NOTICES.txt を作り直してコミットする (CI が `--check` で検査する)。
   vite の JS の bundle に新しいパッケージが入ると生成スクリプトが止まるので、`BUNDLED` に足す。
   CSS やフォントだけを足すパッケージ (bootstrap-icons のような) は検出できないので、手で `BUNDLED` に足す

@@ -96,10 +96,18 @@ jobs:
           && (github.event_name == 'pull_request'
               || (needs.plan.result == 'success'
                   && needs.plan.outputs.release == 'true')) }}
-    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        platform: [macos-latest, windows-latest]
+    runs-on: ${{ matrix.platform }}
     timeout-minutes: 45
     permissions:
       contents: read
+    # The Windows runner's default shell is PowerShell; the steps are written for bash.
+    defaults:
+      run:
+        shell: bash
     steps:
       - name: Checkout
         uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
@@ -153,7 +161,10 @@ jobs:
       # The tests in licenses.rs only see direct dependencies; regenerating and comparing also catches
       # a transitive dependency that an update brought in. cargo-about's output format can change
       # between versions, so install the one the script pins (the script refuses any other).
+      # The notices do not depend on the runner (the script asks cargo for every shipped target),
+      # so one platform checks them.
       - name: Read cargo-about version
+        if: matrix.platform == 'macos-latest'
         id: cargo-about
         run: |
           version=$(sed -n 's/^CARGO_ABOUT_VERSION=//p' scripts/generate-third-party-notices.sh)
@@ -161,11 +172,13 @@ jobs:
           echo "version=$version" >> "$GITHUB_OUTPUT"
 
       - name: Install cargo-about
+        if: matrix.platform == 'macos-latest'
         uses: taiki-e/install-action@4cef1412cce204788f482e778a0b9187f9626a29 # v2.87.21
         with:
           tool: cargo-about@${{ steps.cargo-about.outputs.version }}
 
       - name: Check THIRD-PARTY-NOTICES.txt is up to date
+        if: matrix.platform == 'macos-latest'
         run: bash scripts/generate-third-party-notices.sh --check
 
   # The draft release the build uploads to. A draft left by a failed run is reused, with its target
@@ -232,10 +245,23 @@ jobs:
     # needs only works within one run, so the tests are not split into another workflow.
     needs: [plan, test, draft]
     if: needs.plan.outputs.release == 'true'
-    runs-on: macos-latest
+    strategy:
+      # One platform failing must not cancel the other: the draft keeps what was uploaded, and
+      # re-running the failed job completes it.
+      fail-fast: false
+      matrix:
+        include:
+          - platform: macos-latest
+            rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+          - platform: windows-latest
+            rust-targets: ''
+    runs-on: ${{ matrix.platform }}
     timeout-minutes: 60
     permissions:
       contents: write
+    defaults:
+      run:
+        shell: bash
     steps:
       # persist-credentials: false so the write-capable GITHUB_TOKEN is not left in .git/config, where
       # install scripts and third-party actions could pick it up. Every `uses:` is pinned to a commit
@@ -263,7 +289,7 @@ jobs:
         uses: dtolnay/rust-toolchain@2c7215f132e9ebf062739d9130488b56d53c060c # master
         with:
           toolchain: stable
-          targets: aarch64-apple-darwin,x86_64-apple-darwin
+          targets: ${{ matrix.rust-targets }}
 
       - name: Cache Rust (cargo + target)
         uses: Swatinem/rust-cache@e18b497796c12c097a38f9edb9d0641fb99eee32 # v2
@@ -276,6 +302,7 @@ jobs:
       # With a secret missing, the tauri CLI gets an empty string and still builds (ad-hoc signed or
       # not notarized), and publish would release that. Fail here instead.
       - name: Check signing secrets
+        if: matrix.platform == 'macos-latest'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -300,6 +327,7 @@ jobs:
       # The Build step gets only APPLE_SIGNING_IDENTITY, so the certificate is imported once, here.
       # The keychain password is disposable, so it is generated rather than kept as a secret.
       - name: Import Apple Developer certificate
+        if: matrix.platform == 'macos-latest'
         env:
           APPLE_CERTIFICATE: ${{ secrets.APPLE_CERTIFICATE }}
           APPLE_CERTIFICATE_PASSWORD: ${{ secrets.APPLE_CERTIFICATE_PASSWORD }}
@@ -327,6 +355,7 @@ jobs:
       # With APPLE_* the tauri CLI signs, notarizes and staples the .app, and signs the dmg. It does
       # not notarize the dmg; the next step does.
       - name: Build (sign and notarize the app)
+        if: matrix.platform == 'macos-latest'
         env:
           APPLE_SIGNING_IDENTITY: ${{ secrets.APPLE_SIGNING_IDENTITY }}
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -337,6 +366,7 @@ jobs:
       # Without this, Gatekeeper rejects the downloaded dmg (spctl --type open says
       # "Unnotarized Developer ID"), even though the .app inside is notarized.
       - name: Notarize the dmg
+        if: matrix.platform == 'macos-latest'
         id: dmg
         env:
           APPLE_ID: ${{ secrets.APPLE_ID }}
@@ -373,15 +403,32 @@ jobs:
           spctl --assess --type open --context context:primary-signature -vv "$DMG"
           echo "dmg=$DMG" >> "$GITHUB_OUTPUT"
 
+      # The installer is not code-signed (there is no Windows certificate), so SmartScreen warns on
+      # first run. The name is checked because the publish job looks for exactly this asset.
+      - name: Build the Windows installer
+        if: matrix.platform == 'windows-latest'
+        id: nsis
+        env:
+          VERSION: ${{ needs.plan.outputs.version }}
+        run: |
+          pnpm exec tauri build --bundles nsis
+          installer="src-tauri/target/release/bundle/nsis/Stashling_${VERSION}_x64-setup.exe"
+          if [ ! -f "$installer" ]; then
+            echo "::error::the build did not produce ${installer}"
+            exit 1
+          fi
+          echo "installer=$installer" >> "$GITHUB_OUTPUT"
+
       # Uploaded by release id, after making sure it is still this run's draft: "Re-run failed jobs"
       # reuses the saved id, and a later run may have taken the draft over (moving its target to that
       # run's commit) or published it since.
-      - name: Upload the dmg to the draft release
+      - name: Upload the dmg or the installer to the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_ID: ${{ needs.draft.outputs.release_id }}
-          DMG: ${{ steps.dmg.outputs.dmg }}
+          DMG: ${{ steps.dmg.outputs.dmg || steps.nsis.outputs.installer }}
+          CONTENT_TYPE: ${{ matrix.platform == 'macos-latest' && 'application/x-apple-diskimage' || 'application/vnd.microsoft.portable-executable' }}
         run: |
           state=$(gh api "repos/${GH_REPO}/releases/${RELEASE_ID}" --jq '"\(.draft) \(.target_commitish)"')
           if [ "$state" != "true ${GITHUB_SHA}" ]; then
@@ -399,9 +446,9 @@ jobs:
             echo "Deleted the previous asset ${id} (${NAME})."
           done
           gh api -X POST "https://uploads.github.com/repos/${GH_REPO}/releases/${RELEASE_ID}/assets?name=${NAME}" \
-            -H "Content-Type: application/x-apple-diskimage" --input "$DMG" --jq '.browser_download_url'
+            -H "Content-Type: ${CONTENT_TYPE}" --input "$DMG" --jq '.browser_download_url'
 
-  # Publish the draft only after the build uploaded the dmg; a failed run leaves it a draft.
+  # Publish the draft only after the builds uploaded the dmg and the installer; a failed run leaves it a draft.
   publish:
     needs: [plan, draft, build]
     if: needs.plan.outputs.release == 'true'
@@ -436,15 +483,16 @@ jobs:
             exit 1
           fi
           # Another run for the same commit may have deleted the dmg and failed before uploading its own,
-          # and a re-run of this run reuses its earlier successful build. Never publish without the dmg.
-          NAME="Stashling_${VERSION}_universal.dmg"
-          export NAME
-          uploaded=$(gh api --paginate "repos/${GH_REPO}/releases/${RELEASE_ID}/assets?per_page=100" \
-            --jq '[.[] | select(.name == env.NAME and .state == "uploaded")] | length')
-          if [ "$uploaded" != "1" ]; then
-            echo "::error::release ${RELEASE_ID} does not hold ${NAME}; not publishing it."
-            exit 1
-          fi
+          # and a re-run of this run reuses its earlier successful build. Never publish without the dmg
+          # and the Windows installer.
+          assets=$(gh api --paginate "repos/${GH_REPO}/releases/${RELEASE_ID}/assets?per_page=100" \
+            --jq '.[] | select(.state == "uploaded") | .name')
+          for NAME in "Stashling_${VERSION}_universal.dmg" "Stashling_${VERSION}_x64-setup.exe"; do
+            if [ "$(printf '%s\n' "$assets" | grep -cxF "$NAME")" != "1" ]; then
+              echo "::error::release ${RELEASE_ID} does not hold ${NAME}; not publishing it."
+              exit 1
+            fi
+          done
           # tag_name is sent again for the same reason as in the draft job.
           gh api -X PATCH "repos/${GH_REPO}/releases/${RELEASE_ID}" \
             -F draft=false -f make_latest=true \

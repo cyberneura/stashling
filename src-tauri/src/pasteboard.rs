@@ -235,7 +235,7 @@ pub fn accessibility_trusted(prompt: bool) -> bool {
 }
 
 /// Posts ⌘V to the focused app.
-pub fn send_cmd_v() -> Result<(), String> {
+pub fn send_paste_shortcut() -> Result<(), String> {
     use core_graphics::event::{CGEvent, CGEventFlags, CGEventTapLocation};
     use core_graphics::event_source::{CGEventSource, CGEventSourceStateID};
     const KEY_V: u16 = 9;

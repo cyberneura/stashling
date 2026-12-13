@@ -1,5 +1,6 @@
 <script lang="ts">
   import { formatHotkey } from '../api';
+  import { isWindows } from '../platform';
 
   interface Props {
     value: string;
@@ -7,20 +8,28 @@
   }
   let { value, onchange }: Props = $props();
 
-  const MODIFIERS = [
-    { name: 'Control', symbol: '⌃', aliases: ['control', 'ctrl'] },
-    { name: 'Alt', symbol: '⌥', aliases: ['alt', 'option'] },
-    { name: 'Shift', symbol: '⇧', aliases: ['shift'] },
-    { name: 'Command', symbol: '⌘', aliases: ['command', 'cmd', 'super', 'meta', 'commandorcontrol', 'cmdorctrl'] },
-  ] as const;
-  type Modifier = (typeof MODIFIERS)[number]['name'];
+  type Modifier = 'Control' | 'Alt' | 'Shift' | 'Command';
+  // `CommandOrControl` is Control on Windows, where `Command` is the Windows key.
+  const MODIFIERS: { name: Modifier; symbol: string; aliases: string[] }[] = isWindows
+    ? [
+        { name: 'Control', symbol: 'Ctrl', aliases: ['control', 'ctrl', 'commandorcontrol', 'cmdorctrl'] },
+        { name: 'Alt', symbol: 'Alt', aliases: ['alt', 'option'] },
+        { name: 'Shift', symbol: 'Shift', aliases: ['shift'] },
+        { name: 'Command', symbol: 'Win', aliases: ['command', 'cmd', 'super', 'meta'] },
+      ]
+    : [
+        { name: 'Control', symbol: '⌃', aliases: ['control', 'ctrl'] },
+        { name: 'Alt', symbol: '⌥', aliases: ['alt', 'option'] },
+        { name: 'Shift', symbol: '⇧', aliases: ['shift'] },
+        { name: 'Command', symbol: '⌘', aliases: ['command', 'cmd', 'super', 'meta', 'commandorcontrol', 'cmdorctrl'] },
+      ];
 
   const parsed = $derived.by(() => {
     const parts = value.split('+').map((p) => p.trim()).filter(Boolean);
     const mods = new Set<Modifier>();
     let key = '';
     for (const p of parts) {
-      const m = MODIFIERS.find((x) => (x.aliases as readonly string[]).includes(p.toLowerCase()));
+      const m = MODIFIERS.find((x) => x.aliases.includes(p.toLowerCase()));
       if (m) mods.add(m.name);
       else key = p;
     }
@@ -77,7 +86,7 @@
   {#each MODIFIERS as m (m.name)}
     <button
       type="button"
-      class="h-7 w-7 cursor-pointer rounded-md border text-sm {parsed.mods.has(m.name)
+      class="h-7 min-w-7 cursor-pointer rounded-md border px-1 text-sm {parsed.mods.has(m.name)
         ? 'border-sky-500 bg-sky-600/40 text-white'
         : 'border-zinc-700 bg-zinc-800 text-zinc-500 hover:text-zinc-300'}"
       aria-pressed={parsed.mods.has(m.name)}
