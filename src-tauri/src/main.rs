@@ -1837,7 +1837,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     // A left click opens the history, as tray icons on Windows do; the menu is on the right button.
     #[cfg(not(target_os = "macos"))]
     let tray = TrayIconBuilder::with_id("main")
-        .icon(tauri::include_image!("icons/32x32.png"))
+        .icon(tauri::include_image!("icons/tray-win.png"))
         .show_menu_on_left_click(false)
         .on_tray_icon_event(|tray, event| {
             use tauri::tray::{MouseButton, MouseButtonState, TrayIconEvent};
