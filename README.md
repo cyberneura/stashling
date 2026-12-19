@@ -6,6 +6,24 @@ Press **⌥⌘V** to open the history, then click an item (or press ↵) to past
 
 Website: https://www.cyberneura.com/app/stashling
 
+![Searching the history, unindenting a code snippet in the editor and showing a URL as a QR code](docs/images/demo.gif)
+
+## What it can do
+
+**[See every feature with screenshots →](docs/features.md)**
+
+- **Paste into the app you were using.** ⌥⌘V opens the history; ↵ or a click pastes the item, ⌘1–⌘9 paste the first
+  nine. Copying something again moves it to the top instead of adding it twice.
+- **Search with several words.** Only items that contain all the words stay.
+- **Fix the text before pasting.** The preview is an editor, with Unindent, Join lines and Smart join (AI).
+- **Actions on each item.** Run your own commands, split into lines, show as a QR code, translate, and type it key by
+  key for a VNC viewer or a password prompt that refuses a paste. Actions that send text to AI have a gold **AI** badge.
+- **Revolver and Palette.** Check several items, then copy them one after another with ⌘B from any app, or get one
+  copy button per entry. The `stashling` command line tool opens them too.
+- **Chat about an item** with Claude Code, Codex or fm, using the CLI already on your Mac.
+- **Private copies stay out.** Copies that password managers mark as private are not recorded, and the history stays
+  on your computer.
+
 ## Install
 
 ```sh
