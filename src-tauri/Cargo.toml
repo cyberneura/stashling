@@ -1,6 +1,6 @@
 [package]
 name = "stashling"
-version = "0.10.2"
+version = "0.10.3"
 description = "Clipboard history in the macOS menu bar and the Windows notification area"
 edition = "2021"
 publish = false
