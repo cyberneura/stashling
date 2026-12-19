@@ -124,6 +124,9 @@ skills/stashling/         エージェントスキル (~/.claude/skills/stashlin
   vite の JS の bundle に新しいパッケージが入ると生成スクリプトが止まるので、`BUNDLED` に足す。
   CSS やフォントだけを足すパッケージ (bootstrap-icons のような) は検出できないので、手で `BUNDLED` に足す
 - bundled な C ライブラリを持つ `*-sys` crate が増えると生成スクリプトが止まる。ライセンスを確かめて `NATIVE` に足す
+- macOS のアイコンは `icon.icns` に加えて `Assets.car` (アセットカタログ) を同梱し、Info.plist の `CFBundleIconName` で指す。
+  ICNS だけだと、macOS 27 のシステム設定の一覧で明るい台座の中に縮んで出る。作り直しは `scripts/build-macos-icon.sh`
+  (`src-tauri/icons/source/README.md`)
 
 ## 開発
 
