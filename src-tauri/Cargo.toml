@@ -1,6 +1,6 @@
 [package]
 name = "stashling"
-version = "0.10.3"
+version = "0.11.0"
 description = "Clipboard history in the macOS menu bar and the Windows notification area"
 edition = "2021"
 publish = false
@@ -44,7 +44,10 @@ windows-sys = { version = "0.61", features = [
 ] }
 
 [target.'cfg(target_os = "macos")'.dependencies]
+# block2 and objc2-app-kit: the Command+Q key monitor (quit.rs), at the versions tao already uses
+block2 = { version = "0.6", default-features = false, features = ["std"] }
 objc2 = "0.6"
+objc2-app-kit = { version = "0.3.2", default-features = false, features = ["std", "block2", "NSEvent", "NSResponder", "NSWindow"] }
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSArray", "NSData", "NSDictionary", "NSError", "NSGeometry", "NSString", "NSURL", "NSValue"] }
 objc2-vision = { version = "0.3.2", default-features = false, features = ["std", "VNObservation", "VNRecognizeTextRequest", "VNRequest", "VNRequestHandler", "VNTypes"] }
 core-graphics = "0.24"
