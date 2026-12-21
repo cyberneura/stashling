@@ -1,5 +1,6 @@
-// Stashling のチャットの会話 (Kayoiji の textpad から移植)。AI のプロセスの起動と終了、送信、許可や質問への返事を受け持つ。
-// 画面 (ChatView.svelte) は、ここの状態を表示して操作を呼ぶだけ。
+// The Stashling chat conversation (ported from Kayoiji's textpad). Handles starting and stopping
+// the AI process, sending, and replying to permission requests and questions.
+// The screen (ChatView.svelte) only shows this state and calls the operations.
 import { createProtocol } from './agents';
 import type {
   ChatHost,
@@ -24,22 +25,22 @@ export function isProvider(value: unknown): value is Provider {
   return PROVIDERS.some((provider) => provider.value === value);
 }
 
-/** モデルを選べる AI。fm のモデルは 1 つしか無い。 */
+/** AIs whose model can be chosen. fm has only one model. */
 export type ModelProvider = Exclude<Provider, 'fm'>;
 
-/** 初めに選ばれているモデル。空にすると、それぞれの CLI の既定のモデルになる。 */
+/** The model selected at first. Empty means each CLI's default model. */
 export const DEFAULT_MODELS: Record<ModelProvider, string> = {
   claude: 'claude-sonnet-5-5',
   codex: 'gpt-6.2-sol'
 };
 
-/** モデルの入力欄に出す候補。ここに無い名前も入力できる。 */
+/** Suggestions shown in the model input. Names not listed here can be typed too. */
 export const MODEL_SUGGESTIONS: Record<ModelProvider, string[]> = {
   claude: ['claude-sonnet-5-5', 'claude-haiku-5-5', 'claude-opus-5-5', 'claude-fable-5-2'],
   codex: ['gpt-6.2-sol']
 };
 
-/** Rust の `agent` のコマンドへの口。テストでは差し替える。 */
+/** The gateway to the Rust `agent` commands. Replaced in tests. */
 export interface AgentIo {
   reset(): Promise<{ highestId: number; generation: number; cwd: string }>;
   start(
@@ -55,30 +56,33 @@ export interface AgentIo {
   stop(id: number, generation: number): Promise<void>;
 }
 
-// Codex は、読むだけのサンドボックスで動かす。承認の方針を never にして、サンドボックスの外での実行を
-// 求めさせない。求めさせると、画面で承認したコマンドはサンドボックスの外で動く。
+// Codex runs in a read-only sandbox. The approval policy is never, so it does not ask to run
+// outside the sandbox. If it could ask, a command approved on screen would run outside the sandbox.
 const CODEX_THREAD = { sandbox: 'read-only', approvalPolicy: 'never', developerInstructions: INSTRUCTIONS };
 
 export class Chat {
   provider = $state<Provider>('claude');
-  /** AI ごとのモデル。空なら CLI の既定。 */
+  /** The model per AI. Empty means the CLI's default. */
   models = $state<Record<ModelProvider, string>>({ ...DEFAULT_MODELS });
   /**
-   * Claude Code と Codex に、利用者のふだんの設定 (MCP サーバー、フック、許可ルール、スキル) を読ませるか。
-   * 既定は読ませない。読ませると、それらはサンドボックスの外で動く。
+   * Whether Claude Code and Codex load the user's usual settings (MCP servers, hooks, permission
+   * rules, skills). Off by default. When loaded, they run outside the sandbox.
    */
   inherit = $state(false);
   items = $state<Item[]>([]);
-  /** メッセージを受け付けられる。 */
+  /** Can accept a message. */
   ready = $state(false);
-  /** 答えている途中。 */
+  /** In the middle of answering. */
   busy = $state(false);
   starting = $state(false);
-  /** 利用枠の表示 (例: "5h 25% · 7d 43%")。 */
+  /** Usage limit display (e.g. "5h 25% · 7d 43%"). */
   usage = $state('');
-  /** AI を起動したフォルダー。 */
+  /** The folder the AI was started in. */
   cwd = $state('');
-  /** 会話が増えたり伸びたりするたびに進む。会話の末尾への自動スクロールが見る。 */
+  /**
+   * Advances when an item is added and when an existing item is updated by streaming. Auto-scroll to the end of the conversation
+   * watches it.
+   */
   revision = $state(0);
 
   private readonly io: AgentIo;
@@ -86,20 +90,26 @@ export class Chat {
   private nextId = 0;
   private opened = false;
   private initializing: Promise<void> | null = null;
-  /** 送った回数。止める操作を、押した時のターンに結び付ける。 */
+  /** Number of sends. Ties a stop to the turn that was running when it was pressed. */
   private turns = 0;
-  /** 今の会話の番号。Claude Code と Codex ではプロセスの ID、fm では会話の記録の番号。 */
+  /**
+   * The current conversation's number. The process ID for Claude Code and Codex, the conversation
+   * log number for fm.
+   */
   private conversation: number | null = null;
-  /** fm が答えている途中のプロセスの ID。 */
+  /** The ID of the fm process that is answering. */
   private turn: number | null = null;
-  /** 会話を止めた。止めた後に届いた出力は捨てる。 */
+  /** The conversation was stopped. Output arriving after the stop is discarded. */
   private stopped = false;
   private protocol: ChatProtocol | null = null;
   private fm: FmProtocol | null = null;
   private sessionId: string | null = null;
-  /** この会話で AI が受け取ったコンテクスト。同じ内容を送り直さないために覚える。 */
+  /**
+   * Context the AI has received in this conversation. Remembered so the same content is not sent
+   * again.
+   */
   private sent: ChatContext | null = null;
-  /** 送っている途中のコンテクスト。AI が受け取ったら `sent` にする。 */
+  /** Context being sent. Moved to `sent` once the AI receives it. */
   private sending: ChatContext | null = null;
 
   constructor(io: AgentIo) {
@@ -107,8 +117,9 @@ export class Chat {
   }
 
   /**
-   * 画面を読み込んだ時に呼ぶ。前の画面が起動した AI が残っていれば、Rust の側が終わらせる。
-   * 番号と世代は、ここで Rust から受け取る。受け取る前に AI を起動すると、Rust に断られる。
+   * Called when the screen loads. If an AI started by a previous screen is still running, the Rust
+   * side ends it. The number and generation are received from Rust here. Starting the AI before
+   * receiving them is refused by Rust.
    */
   init(): Promise<void> {
     this.initializing ??= this.io
@@ -125,11 +136,11 @@ export class Chat {
     return this.initializing;
   }
 
-  /** チャットを開いた時に呼ぶ。初めて開いた時に AI を起動する。 */
+  /** Called when the chat is opened. Starts the AI the first time it is opened. */
   async open(): Promise<void> {
     if (this.opened) return;
     this.opened = true;
-    // 初期化を待つ間も「起動中」にして、始め直しや AI の切り替えを受け付けない。
+    // Stay "starting" while waiting for initialization too, and refuse restarts and AI switches.
     this.starting = true;
     try {
       await this.init();
@@ -142,14 +153,14 @@ export class Chat {
     await this.launch(null);
   }
 
-  /** ふだんの設定を読ませるかを変える。会話は、その設定で始め直す。 */
+  /** Changes whether the usual settings are loaded. The conversation restarts with that setting. */
   async setInherit(inherit: boolean): Promise<void> {
     if (inherit === this.inherit || this.starting) return;
     this.inherit = inherit;
     if (this.opened && this.provider !== 'fm') await this.restart();
   }
 
-  /** 今の AI のモデルを変える。会話は、そのモデルで始め直す。 */
+  /** Changes the current AI's model. The conversation restarts with that model. */
   async setModel(model: string): Promise<void> {
     const provider = this.provider;
     if (provider === 'fm' || this.starting) return;
@@ -160,18 +171,23 @@ export class Chat {
   }
 
   async setProvider(provider: Provider): Promise<void> {
-    // 起動の途中では切り替えない (起動し直しを受け付けないので、表示と中身が食い違う)。
+    // Do not switch while starting (restarts are refused then, so the display and the state would
+    // disagree).
     if (provider === this.provider || this.starting) return;
     this.provider = provider;
     if (this.opened) await this.restart();
   }
 
-  /** 会話を捨てて始め直す。`resume` があれば、その会話の続きとしてプロセスだけを起動し直す。 */
+  /**
+   * Discards the conversation and starts over. With `resume`, only the process is restarted,
+   * continuing that conversation.
+   */
   async restart(resume: string | null = null): Promise<void> {
     if (this.starting) return;
     this.starting = true;
     try {
-      // 初期化に失敗していたら、起動しない (AI の出力を受け取れないまま、応答を待ち続けることになる)。
+      // If initialization failed, do not start (we would keep waiting for a response without ever
+      // receiving the AI's output).
       await this.init();
     } catch (cause) {
       this.starting = false;
@@ -185,7 +201,7 @@ export class Chat {
     this.conversation = null;
     this.turn = null;
     try {
-      // fm の会話の番号はプロセスの ID ではないが、無い ID を止めても何も起きない。
+      // fm's conversation number is not a process ID, but stopping a nonexistent ID does nothing.
       for (const id of running) await this.io.stop(id, this.generation);
     } catch (cause) {
       this.starting = false;
@@ -198,8 +214,9 @@ export class Chat {
       this.sessionId = null;
       this.sent = null;
     }
-    // 会話を残して起動し直す時は、返事を待っていた許可と質問を無効にする。新しいプロセスは要求の番号を
-    // 初めから付け直すので、残したカードを押すと、同じ番号の別の操作への返事になる。
+    // When restarting while keeping the conversation, invalidate the permission requests and
+    // questions awaiting a reply. The new process numbers its requests from the start again, so
+    // pressing a kept card would answer a different request with the same number.
     for (const item of this.items) {
       if (item.kind === 'permission' && !item.decision) item.decision = 'deny';
       if (item.kind === 'question' && !item.decision) item.decision = 'declined';
@@ -208,7 +225,7 @@ export class Chat {
     await this.launch(resume);
   }
 
-  /** 1 通を送る。受け付けたら true。答えは `items` に届く。 */
+  /** Sends one message. True if accepted. The answer arrives in `items`. */
   send(request: string, context: ChatContext): boolean {
     if (!this.ready || this.busy || !this.protocol) return false;
     this.items.push({ kind: 'user', text: request });
@@ -223,10 +240,10 @@ export class Chat {
   async interrupt(): Promise<void> {
     const protocol = this.protocol;
     const turn = this.turns;
-    // 待っている間にターンが終わって次のターンが始まっていたら、次のターンは止めない。
+    // If the turn ended and the next turn started while waiting, do not stop the next turn.
     const live = () => !this.stopped && this.protocol === protocol && this.turns === turn && this.busy;
     if (!protocol || !live()) return;
-    // 返事を待っている許可や質問は、断ってから止める。
+    // Decline any permission requests or questions awaiting a reply before stopping.
     for (const item of this.items) {
       if (!live()) return;
       if (item.kind === 'permission' && !item.decision) await this.respondPermission(item, 'deny');
@@ -240,15 +257,17 @@ export class Chat {
   async respondPermission(item: PermissionItem, decision: PermissionDecision): Promise<void> {
     if (this.stopped || !this.protocol || !this.items.includes(item) || item.decision) return;
     const protocol = this.protocol;
-    // 送る前に決める。2 度押しても 2 度送らない。送れなかった時は、エンジンが未決に戻す。
+    // Decide before sending. Pressing twice does not send twice. If sending fails, the engine puts
+    // it back to undecided.
     item.decision = decision;
     await protocol.respondPermission(item, decision);
-    // 送っている間に起動し直していたら、エンジンは「送れなかった」として未決に戻す。そのカードは前のプロセスの
-    // ものなので、押せるままにしない (新しいプロセスの、同じ番号の別の要求への返事になる)。
+    // If the process was restarted while sending, the engine treats it as "could not send" and puts
+    // it back to undecided. The card belongs to the previous process, so do not leave it pressable
+    // (it would answer a different request with the same number in the new process).
     if (this.protocol !== protocol && !item.decision) item.decision = 'deny';
   }
 
-  /** 質問に答える。`answers` は質問文 → 答え。null は答えずに断る。 */
+  /** Answers a question. `answers` maps question text → answer. null declines without answering. */
   async answerQuestion(item: QuestionItem, answers: Record<string, string> | null): Promise<void> {
     if (this.stopped || !this.protocol?.answerQuestion || !this.items.includes(item) || item.decision) return;
     const protocol = this.protocol;
@@ -259,8 +278,9 @@ export class Chat {
   }
 
   /**
-   * 考えている途中の表示を出すか。閉じられないまま終わった項目 (プロセスの終了) を動かし続けないように、
-   * 答えている間の、最後の利用者のメッセージより後の項目だけにする。
+   * Whether to show the thinking indicator. So that items that ended without being closed (when the
+   * process exits) do not keep animating, only items after the user's last message, while
+   * answering, show it.
    */
   thinking(item: Item): boolean {
     if (item.kind !== 'thinking' || !item.streaming || !this.busy) return false;
@@ -271,7 +291,7 @@ export class Chat {
     return false;
   }
 
-  /** Claude Code か Codex が標準出力に書いた 1 行。 */
+  /** One line that Claude Code or Codex wrote to stdout. */
   line(id: number, line: string): void {
     if (id !== this.conversation || this.stopped) return;
     try {
@@ -282,7 +302,7 @@ export class Chat {
     this.revision++;
   }
 
-  /** fm が標準出力に書いた、答えの続き。 */
+  /** A continuation of the answer that fm wrote to stdout. */
   chunk(id: number, text: string): void {
     if (id === this.turn) this.fm?.handleChunk(text);
   }
@@ -316,11 +336,12 @@ export class Chat {
     const id = ++this.nextId;
     this.conversation = id;
     const provider = this.provider;
-    // プロセスを起動し直すと番号が変わる。前のプロセスから遅れて届いた呼び出しに、今の状態を書き換えさせない。
+    // Restarting the process changes the number. Do not let calls arriving late from the previous
+    // process rewrite the current state.
     const live = () => this.conversation === id && !this.stopped;
     const chat = this;
-    // 書き込みは、頼んだ順に 1 つずつ Rust に渡す。まとめて渡すと、届く順が入れ替わることがある
-    // (止める指示より先に、次のメッセージが届くなど)。
+    // Writes are handed to Rust one at a time, in the order requested. Handing them over together
+    // can reorder their arrival (e.g. the next message arriving before the stop instruction).
     let writing: Promise<unknown> = Promise.resolve();
     const write = async (payload: unknown): Promise<boolean> => {
       if (!live()) return false;
@@ -337,7 +358,8 @@ export class Chat {
       }
     };
     const host: ChatHost = {
-      // エンジンは、待った後にもここから項目を探して書き換える。前の会話の口には、今の会話の項目を見せない。
+      // The engine looks up items here to rewrite them even after waiting. Do not show the current
+      // conversation's items to the previous conversation's gateway.
       get items() {
         return live() ? chat.items : [];
       },
@@ -407,7 +429,8 @@ export class Chat {
             await this.io.respond(turn, this.generation, id, prompt, INSTRUCTIONS);
             return live();
           } catch (cause) {
-            // 起動を待つ間に止めた時は、Rust が起動を断る。それはエラーとして出さない。
+            // If stopped while waiting for the start, Rust refuses to start. Do not show that as an
+            // error.
             if (live() && this.turn === turn) {
               this.turn = null;
               this.note(
@@ -434,10 +457,11 @@ export class Chat {
     const model = this.models[provider];
     this.protocol = createProtocol(provider, host, {
       resume,
-      // 起動し直した時は、画面に会話が残っている。
+      // When restarted, the conversation is still on screen.
       replayHistory: false,
       threadParams: { ...CODEX_THREAD, ...(model ? { model } : {}) },
-      // ふだんの設定で動かさない時は、MCP サーバーを止めて起動している。止め損ねたまま会話を始めない。
+      // When not running with the usual settings, the MCP servers are stopped at startup. Do not
+      // start a conversation if stopping them failed.
       requireNoMcpTools: !this.inherit,
       readClaudeSessions: async () => ''
     });
