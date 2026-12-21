@@ -89,6 +89,10 @@ skills/stashling/         エージェントスキル (~/.claude/skills/stashlin
   (api_key があり得る)、外部での変更は本文の sha256 で検出する。Launch at Login は OS が状態を持つのでその場で切り替える
 - CLI には履歴を読み出すコマンドを作らない (パスワードも入っているので、エージェントに読ませない)
 - `config_override_command` は AI 機能を初めて使う時にだけ実行する (起動時に 1Password を叩かない)
+- Command+Q asks before quitting (macOS, `src-tauri/src/quit.rs`, ported from cyberneura/flintkey). An NSEvent local
+  key monitor installed in `setup` catches it: a sheet on the normal window it was sent to, or a free-standing alert
+  from the history panel (`MAIN`, an NSPanel that cannot carry a sheet). The default menu's Quit is replaced by an
+  item without the shortcut (`quit::replace_menu_item`). Keep it in step with flintkey's `quit.rs`.
 
 ## Windows
 

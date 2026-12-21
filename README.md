@@ -162,6 +162,14 @@ The chat window talks to an AI CLI on your Mac:
 | ⌘⌫ | Delete |
 | Esc | Close |
 
+## Quitting (macOS)
+
+Command+Q asks before quitting. In a normal window (settings, chat, Copy Buffer and the other tools) the question is a
+sheet on that window, and Quit or a second Command+Q quits. In the history panel it is a free-standing alert that only
+its Quit / Cancel buttons answer (the system draws it, so the app does not see keys pressed while it is up). Choosing
+Quit Stashling in the menu bar icon's menu or the app menu with the mouse quits without asking. Because the key is
+caught first, Command+Q cannot be recorded as a hotkey in Settings.
+
 ## Permissions
 
 Pasting is done by sending ⌘V to the frontmost app, which needs **Accessibility** permission

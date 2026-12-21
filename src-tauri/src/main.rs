@@ -24,6 +24,8 @@ mod ocr;
 mod ocr;
 mod qr;
 #[cfg(target_os = "macos")]
+mod quit;
+#[cfg(target_os = "macos")]
 mod pasteboard;
 #[cfg(windows)]
 #[path = "pasteboard_win.rs"]
@@ -1888,10 +1890,33 @@ fn main() -> std::process::ExitCode {
     if let Some(code) = cli::run(&args) {
         return code;
     }
-    tauri::Builder::default()
-        .plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
+    let builder =
+        tauri::Builder::default().plugin(tauri_plugin_single_instance::init(|app, _args, _cwd| {
             show_panel(app)
-        }))
+        }));
+    // ⌘Q asks first (`quit.rs`): the default menu's Quit gives way to an item without the shortcut.
+    #[cfg(target_os = "macos")]
+    let builder = builder
+        .menu(|app| {
+            let menu = Menu::default(app)?;
+            match menu
+                .items()?
+                .first()
+                .and_then(|item| item.as_submenu().cloned())
+            {
+                Some(app_menu) => quit::replace_menu_item(app, &app_menu)?,
+                None => eprintln!(
+                    "stashling: the default menu has no app menu; its Quit quits without asking"
+                ),
+            }
+            Ok(menu)
+        })
+        .on_menu_event(|app, event| {
+            if event.id().as_ref() == quit::MENU_ID {
+                app.exit(0);
+            }
+        });
+    builder
         .plugin(
             tauri_plugin_global_shortcut::Builder::new()
                 .with_handler(|app, shortcut, event| {
@@ -2012,6 +2037,7 @@ fn main() -> std::process::ExitCode {
                 // SAFETY: setup runs on the main thread and the window is alive.
                 let converted = unsafe { panel::convert(window.ns_window()?) };
                 app.state::<AppState>().panel.store(converted, Ordering::SeqCst);
+                quit::watch_command_q(app.handle());
             }
             build_tray(app.handle())?;
             if let Some(e) = cfg_error {
