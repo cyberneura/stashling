@@ -1,94 +1,109 @@
 # Stashling
 
-macOS メニューバー常駐のクリップボード履歴アプリ。⌥⌘V で履歴パネルを出し、クリックで直前のアプリへ貼り付ける。
-Windows 版 (通知領域に常駐、Ctrl+Alt+V) もある。OCR コピー・AI チャット・コマンド実行は macOS のみ。
+A clipboard history app that lives in the macOS menu bar. ⌥⌘V opens the history panel, and a click pastes into the
+previously active app. There is also a Windows version (lives in the notification area, Ctrl+Alt+V). OCR copy, AI
+chat and command execution are macOS only.
 
-## 技術スタック
+## Tech stack
 
-- Tauri 2 (Rust) + Svelte 5 (SvelteKit ではなく素の Vite) + Tailwind CSS 4 + bootstrap-icons
-- pnpm (`pnpm-workspace.yaml` で `minimumReleaseAge: 10080` = 7 日)。新しすぎるバージョンは入らないので、
-  Rust 側の Tauri プラグインも npm 側と同じ minor に揃える (ズレると `tauri dev` が version mismatch で警告する)
+- Tauri 2 (Rust) + Svelte 5 (plain Vite, not SvelteKit) + Tailwind CSS 4 + bootstrap-icons
+- pnpm (`minimumReleaseAge: 10080` = 7 days in `pnpm-workspace.yaml`). Versions that are too new are not installed,
+  so keep the Rust-side Tauri plugins on the same minor as the npm side (a mismatch makes `tauri dev` warn about a
+  version mismatch)
 - SQLite (rusqlite bundled)
 
-## 構成
+## Layout
 
 ```
-src/                      フロントエンド (1 つの index.html をハッシュでルーティング)
-  App.svelte              #/buffer → BufferView, それ以外 → HistoryPanel
-  lib/HistoryPanel.svelte 履歴パネル (検索・一覧・ホバーアクション・ドラッグ並べ替え・プレビュー兼エディター)
-  lib/BufferView.svelte   コピーバッファウインドウ
-  lib/api.ts              invoke ラッパーと型
+src/                      Frontend (one index.html, routed by hash)
+  App.svelte              #/buffer → BufferView, anything else → HistoryPanel
+  lib/HistoryPanel.svelte History panel (search, list, hover actions, drag reordering, preview doubling as editor)
+  lib/BufferView.svelte   Copy buffer window
+  lib/api.ts              invoke wrappers and types
 src-tauri/src/
-  main.rs                 状態・Tauri コマンド・トレイ・ホットキー・ウインドウ制御・クリップボード監視スレッド
-  store.rs                SQLite 永続化 (items / kv)。並び順は sort_key (REAL) の降順
-  pasteboard.rs           NSPasteboard の読み書き、⌘V 送出 (CGEvent)、Accessibility 判定
-  pasteboard_win.rs       上の Windows 版 (同じ関数を持つ)。arboard で読み書き、SendInput で Ctrl+V、前面ウインドウの記憶と復帰
-  panel.rs                メインウインドウを nonactivating NSPanel に差し替える (flintkey と同じ手法)
-  config.rs               ~/.config/stashling/config.yaml と config_override_command
-  ai.rs                   OpenAI / Anthropic 呼び出し (API キーは WebView に渡さない)
-  text_tools.rs           分割・reflow (home-files/rust/reflow-clipboard-text の移植)・日本語判定
-  ocr.rs                  OCR コピー (`screencapture -i` で範囲を選ばせ、Vision (objc2-vision) で文字を読む)
-  qr.rs                   QR コードの SVG (非 ASCII は UTF-8 ECI + バイトモード。`QrCode::new` は日本語を Kanji モードにして化ける)
-  revolver.rs             clipboard-revolver (エントリを順番にコピー)
-  keytype.rs              1 文字ずつキー入力する Type 機能 (pbtype の移植。US 配列のキーコード表)
-  cli.rs                  `stashling add / revolver / palette` (Tauri を組み立てる前に処理して終了する)
-  inbox.rs                CLI → アプリの受け渡し (アプリデータの inbox/ に JSON を置き、監視ループが拾って消す)
-  cli_install.rs          /usr/local/bin/stashling へのリンク作成 (queryfolio の移植)
-  login_item.rs           設定ウインドウの「Launch at Login」(SMAppService。状態は OS 側が持ち、アプリは保存しない)
-  login_item_win.rs       上の Windows 版 (HKCU の Run キー)
-  ocr_unsupported.rs      macOS 以外の ocr (何もしない。ホットキーを登録しないので呼ばれない)
-  settings.rs             設定ウインドウのフォームと config.yaml への書き戻し (行単位の編集)
-  about.rs                About ペインのバージョン・ビルド日時 (build.rs の STASHLING_BUILT_AT)・タイムゾーン略称
-  licenses.rs             自身の LICENSE と THIRD-PARTY-NOTICES.txt を埋め込み、メニューの Third-Party Licenses… と `--license` で出す
-  chat_agent.rs           チャットの AI (Claude Code / Codex / fm) を子プロセスで起動し、標準入出力を chat ウインドウへ中継
-src/lib/chat/             チャット画面 (ChatView / ChatLog / ChatQuestion) と会話の状態 (chat.svelte.ts)
-src/lib/ToolsView.svelte Tools ウインドウ (Revolver / Palette を切り替えて使い回す)
-src/lib/settings/         設定ウインドウ (SettingsView: General / OCR / Type & Revolver / AI / Commands / Permissions / About、HotkeyInput)
-src/lib/platform.ts       Windows 判定 (userAgent) と、ウインドウ内ショートカットの修飾キー (⌘ / Ctrl)
-src/lib/tooltip.ts        自作ツールチップ (`use:tooltip`)。title 属性は表示が遅いので使わない
-vendor/beckwell-ai-chat/  チャットエンジン (git submodule)。`$ai-chat/...` で import する
-skills/stashling/         エージェントスキル (~/.claude/skills/stashling からリンク)
+  main.rs                 State, Tauri commands, tray, hotkeys, window control, clipboard watcher thread
+  store.rs                SQLite persistence (items / kv). Ordered by sort_key (REAL), descending
+  pasteboard.rs           NSPasteboard read/write, sending ⌘V (CGEvent), Accessibility check
+  pasteboard_win.rs       Windows version of the above (same functions). Reads/writes with arboard, sends Ctrl+V with SendInput, remembers and restores the foreground window
+  panel.rs                Swaps the main window for a nonactivating NSPanel (same technique as flintkey)
+  config.rs               ~/.config/stashling/config.yaml and config_override_command
+  ai.rs                   OpenAI / Anthropic calls (API keys are never passed to the WebView)
+  text_tools.rs           Split, reflow (ported from home-files/rust/reflow-clipboard-text), Japanese detection
+  ocr.rs                  OCR copy (lets the user pick a region with `screencapture -i` and reads the text with Vision (objc2-vision))
+  qr.rs                   QR code SVG (non-ASCII uses UTF-8 ECI + byte mode; `QrCode::new` puts Japanese in Kanji mode and garbles it)
+  revolver.rs             clipboard-revolver (copies entries one after another)
+  keytype.rs              Type feature that sends keystrokes one character at a time (ported from pbtype; US layout key code table)
+  cli.rs                  `stashling add / revolver / palette` (handled and exits before Tauri is built)
+  inbox.rs                Handoff from the CLI to the app (puts JSON in inbox/ in the app data; the watcher loop picks it up and deletes it)
+  cli_install.rs          Creates the link at /usr/local/bin/stashling (ported from queryfolio)
+  login_item.rs           "Launch at Login" in the settings window (SMAppService; the OS holds the state, the app does not store it)
+  login_item_win.rs       Windows version of the above (HKCU Run key)
+  ocr_unsupported.rs      ocr for non-macOS (does nothing; never called because the hotkey is not registered)
+  settings.rs             Settings window form and writing back to config.yaml (line-based editing)
+  about.rs                Version, build date/time (STASHLING_BUILT_AT from build.rs) and time zone abbreviation for the About pane
+  licenses.rs             Embeds its own LICENSE and THIRD-PARTY-NOTICES.txt and shows them via the Third-Party Licenses… menu item and `--license`
+  chat_agent.rs           Starts the chat AI (Claude Code / Codex / fm) as a child process and relays stdin/stdout to the chat window
+src/lib/chat/             Chat screen (ChatView / ChatLog / ChatQuestion) and conversation state (chat.svelte.ts)
+src/lib/ToolsView.svelte Tools window (reused by switching between Revolver / Palette)
+src/lib/settings/         Settings window (SettingsView: General / OCR / Type & Revolver / AI / Commands / Permissions / About, HotkeyInput)
+src/lib/platform.ts       Windows detection (userAgent) and the modifier key for in-window shortcuts (⌘ / Ctrl)
+src/lib/tooltip.ts        Custom tooltip (`use:tooltip`). The title attribute is not used because it shows up slowly
+vendor/beckwell-ai-chat/  Chat engine (git submodule). Imported as `$ai-chat/...`
+skills/stashling/         Agent skill (linked from ~/.claude/skills/stashling)
 ```
 
-## 重要な設計判断
+## Key design decisions
 
-- パネルは nonactivating NSPanel。アプリをアクティブにしないので、パネルを隠すと直前のアプリにキー入力が戻り、
-  そこへ CGEvent の ⌘V を送れる。通常ウインドウにすると ⌘V が Stashling 自身に入る
-- NSWindow を NSPanel に差し替えた後は、styleMask を付けるだけでは「クリックしてもアクティブにならない」が効かない
-  (内部フラグ `_preventsActivation` は NSPanel の init でしか立たない)。`panel::convert` で非公開の
-  `_setPreventsActivation:` を呼んでいる。これが効かないと、クリックでの貼り付けが前面アプリの確認で止まる
-- Launch at Login は `SMAppService.mainAppService`。状態は OS が持つので保存しない。dev バイナリ (.app でない) では登録できない
-- クリップボード監視は `changeCount` を 350ms ごとにポーリング。自分が書いた変更は `own_change` で除外する
-  (書き込みと `own_change` 更新は `clip_lock` で監視スレッドと排他)
-- nspasteboard.org の Concealed / Transient / AutoGenerated 型が付いたコピーは記録しない (パスワード対策)
-- AI を使う機能 (Smart join・翻訳・チャット) には必ず金色の AI マークを付ける
-- 分割・翻訳の結果は新しい項目として先頭に追加し、元の項目は残す。結合 (Join lines / Smart join) と Unindent は
-  エディター上部のツールバーから、選択範囲 (無ければ全体) をその場で書き換える。`execCommand('insertText')` で
-  差し替えるので ⌘Z で戻せる
-- 2D コード (QR) は Rust の `qrcode` crate で SVG を作り、パネル内のダイアログで出す
-- テキストの編集はパネル右側のプレビュー欄 (textarea) で直接行い、入力の 400ms 後と項目の切り替え・操作の前に保存する。
-  編集中はホバーで選択を変えない (マウスが一覧を横切っても編集対象が変わらないように)
-  編集中の本文の正は手元 (項目 id ごとの版番号付き `localEdits`)。一覧の再取得は保存キューを流してから読み、
-  取得開始より新しい入力を応答に重ねる。失敗した保存は項目が残っていれば再試行し、それまでその項目の操作を止める。
-  フロントエンドにテスト基盤は無いので、ここを変えたらローカルレビューで競合の経路を確かめる
-- コピーバッファは通常ウインドウ。開いている間だけ ActivationPolicy を Regular にする
-  (フォーカスと Edit メニューの ⌘C/⌘V のため)
-- 一覧のチェックボックスで選んだ項目に、Revolver / Palette / 一括貼り付け / 一括削除ができる。Revolver と
-  Palette は `tools` ウインドウ 1 つを使い回し、閉じるとリボルバーも止める。1 件だけ選んだ時は行で分割する
-- Type (⌨) は ASCII (キーボードの文字) だけの項目に出す。カウントダウンの間に入力先を前面に出してもらい、
-  その時の前面のアプリへ打つ (宛先は確かめない)。Shift を先に押して長めに保持し、キーのイベントにも Shift フラグを
-  立てる (遅い VNC で大文字が小文字になるのを防ぐ。pbtype と同じ)
-- OCR コピーは設定 (config.yaml の `ocr_copy_enabled`) で有効にし、`ocr_copy_hotkey` (既定 ⇧⌘2) で起動する。
-  Vision は swift スクリプトではなく objc2-vision で直接呼ぶ (Command Line Tools が不要で、常駐プロセスなので
-  2 回目以降はモデルの読み込みが済んで速い)。読んだ文字はクリップボードと履歴に入れ、通知には文字数だけを出す
-  (画面上のパスワードが通知センターに残らないように)。画面収録の許可が無いと壁紙しか写らないので、撮る前に確かめる
-- 設定ウインドウは config.yaml を行単位で書き換える (yaml-edit は依存が重いので使わない)。変わったキーの行だけを
-  直し (commands は丸ごと書き直す)、書いた結果を読み直して、フォームと一致しない・フォーム外のキーが変わった時は書かない。
-  ホットキーはファイルを書く前に切り替え、登録できなければ元のキーに戻して保存しない (ファイルと動作中の設定を揃える)。
-  config.yaml の読み込みエラーは値を含めない (serde のメッセージは値を引用し、api_key が画面に出るため)。WebView には config.yaml の本文を渡さず
-  (api_key があり得る)、外部での変更は本文の sha256 で検出する。Launch at Login は OS が状態を持つのでその場で切り替える
-- CLI には履歴を読み出すコマンドを作らない (パスワードも入っているので、エージェントに読ませない)
-- `config_override_command` は AI 機能を初めて使う時にだけ実行する (起動時に 1Password を叩かない)
+- The panel is a nonactivating NSPanel. It does not activate the app, so hiding the panel returns keyboard input to
+  the previous app, and a CGEvent ⌘V can be sent there. With a normal window, ⌘V would go to Stashling itself
+- After swapping the NSWindow for an NSPanel, adding the styleMask alone does not make "clicking does not activate"
+  work (the internal flag `_preventsActivation` is only set in NSPanel's init). `panel::convert` calls the private
+  `_setPreventsActivation:`. If this does not take effect, click-to-paste stops at the check that the target app is frontmost
+- Launch at Login uses `SMAppService.mainAppService`. The OS holds the state, so it is not stored. It cannot be
+  registered from a dev binary (not a .app)
+- The clipboard watcher polls `changeCount` every 350ms. Changes the app wrote itself are excluded via `own_change`
+  (writing and updating `own_change` are serialized against the watcher thread with `clip_lock`)
+- Copies carrying the nspasteboard.org Concealed / Transient / AutoGenerated types are not recorded (to protect
+  passwords)
+- Features that use AI (Smart join, translation, chat) must always carry the gold AI mark
+- Results of split and translate are added at the top as new items, and the original item is kept. Join (Join lines /
+  Smart join) and Unindent rewrite the selection (or the whole text if nothing is selected) in place from the toolbar
+  above the editor. They replace it with `execCommand('insertText')`, so ⌘Z undoes them
+- 2D codes (QR) are generated as SVG with the Rust `qrcode` crate and shown in a dialog inside the panel
+- Text is edited directly in the preview area (textarea) on the right of the panel and saved 400ms after input, and
+  before switching items or running an action.
+  While editing, hovering does not change the selection (so the edit target does not change when the mouse crosses
+  the list).
+  The source of truth for the text being edited is local (`localEdits`, versioned per item id). Refetching the list
+  flushes the save queue before reading, and input newer than the start of the fetch is layered over the response. A
+  failed save is retried while the item still exists, and actions that use the item's text are blocked until a save succeeds.
+  The frontend has no test infrastructure, so if you change this, check the race paths in a local review
+- The copy buffer is a normal window. The ActivationPolicy is Regular only while it is open
+  (for focus and ⌘C/⌘V in the Edit menu)
+- Items selected with the checkboxes in the list support Revolver / Palette / bulk paste / bulk delete. Revolver and
+  Palette reuse a single `tools` window, and closing it also stops the revolver. When only one item is selected, it is
+  split into lines
+- Type (⌨) is shown only for items that are ASCII (keyboard characters) only. During the countdown the user brings the
+  input target to the front, and the text is typed into whatever app is frontmost at that moment (the destination is
+  not checked). Shift is pressed first and held a little longer, and the Shift flag is also set on the key events
+  (prevents uppercase turning into lowercase over a slow VNC; same as pbtype)
+- OCR copy is enabled in the settings (`ocr_copy_enabled` in config.yaml) and started with `ocr_copy_hotkey` (default
+  ⇧⌘2). Vision is called directly through objc2-vision rather than a swift script (no Command Line Tools needed, and
+  since the process is resident, the model is already loaded from the second run on, so it is fast). The recognized
+  text goes into the clipboard and the history, and the notification shows only the character count
+  (so passwords on screen do not stay in Notification Center). Without the Screen Recording permission only the
+  wallpaper is captured, so this is checked before capturing
+- The settings window rewrites config.yaml line by line (yaml-edit is not used because its dependencies are heavy). It
+  edits only the lines of keys that changed (commands is rewritten as a whole), reads the result back, and does not
+  write if it does not match the form or a key outside the form changed.
+  Hotkeys are switched before the file is written; if one cannot be registered, it is reverted to the previous key and
+  nothing is saved (keeping the file and the running settings in sync).
+  config.yaml load errors do not include values (serde's messages quote the value, which would put api_key on
+  screen). The body of config.yaml is never passed to the WebView
+  (it may contain api_key); external changes are detected by the sha256 of the body. Launch at Login is toggled on the
+  spot because the OS holds the state
+- Do not add a CLI command that reads out the history (it contains passwords too; agents must not read the real user's history — check the CLI against a test DB)
+- `config_override_command` runs only the first time an AI feature is used (do not hit 1Password at startup)
 - Command+Q asks before quitting (macOS, `src-tauri/src/quit.rs`, ported from cyberneura/flintkey). An NSEvent local
   key monitor installed in `setup` catches it: a sheet on the normal window it was sent to, or a free-standing alert
   from the history panel (`MAIN`, an NSPanel that cannot carry a sheet). The default menu's Quit is replaced by an
@@ -96,63 +111,72 @@ skills/stashling/         エージェントスキル (~/.claude/skills/stashlin
 
 ## Windows
 
-- OS 依存のコードは `foo.rs` / `foo_win.rs` に分け、`main.rs` の `#[path]` で同じモジュール名に載せる。
-  呼ぶ側 (`main.rs`) に `cfg` を増やさないため、両方に同じ関数を置く
-- Windows には nonactivating panel が無い (`WS_EX_NOACTIVATE` のウインドウは検索欄にキー入力できない)。履歴パネルは
-  普通にフォーカスを取り、開く直前の前面ウインドウを `pasteboard_win` が覚えておいて、貼り付け時に
-  `SetForegroundWindow` で戻してから Ctrl+V を送る。管理者権限のウインドウには送れない (UIPI)
-- クリップボードの変更検知は `GetClipboardSequenceNumber` (macOS の `changeCount` と同じ使い方)
-- 既定のホットキーは `Command` を `Control` に読み替える (`config::default_config`)。Windows の `Command` は Windows キー
-- フロントエンドは `platform.ts` の `isWindows` で、Windows に無い機能 (OCR・チャット・コマンド・Permissions) を隠す
-- Windows の動作確認は実機で行う (macOS からはクロスビルドできない: rusqlite と ring が MSVC の C コンパイラを要る)。
-  `cargo test` と `pnpm tauri build --bundles nsis` を Windows 上で流す。CI の test ジョブは両 OS で走る
+- OS-dependent code is split into `foo.rs` / `foo_win.rs` and loaded under the same module name with `#[path]` in
+  `main.rs`. Both define the same functions so the caller (`main.rs`) does not need more `cfg`
+- Windows has no nonactivating panel (a `WS_EX_NOACTIVATE` window cannot take keyboard input in the search field). The
+  history panel takes focus normally; `pasteboard_win` remembers the foreground window from just before it opened, and
+  on paste brings it back with `SetForegroundWindow` before sending Ctrl+V. Input cannot be sent to elevated
+  (administrator) windows (UIPI)
+- Clipboard change detection uses `GetClipboardSequenceNumber` (used the same way as macOS's `changeCount`)
+- Default hotkeys map `Command` to `Control` (`config::default_config`). On Windows, `Command` is the Windows key
+- The frontend uses `isWindows` from `platform.ts` to hide features Windows does not have (OCR, chat, commands,
+  Permissions)
+- Windows is tested on real hardware (it cannot be cross-built from macOS: rusqlite and ring need the MSVC C
+  compiler). Run `cargo test` and `pnpm tauri build --bundles nsis` on Windows. The CI test job runs on both OSes
 
-## AI チャット
+## AI chat
 
-- beckwell-ai-chat は UI を持たないエンジン。Kayoiji の textpad (Rust の `agent.rs` と `src/lib/chat/*`) を移植した。
-  `chat_agent.rs` と `chat.svelte.ts` は移植元の日本語コメントを残している (移植元と差分を取りやすくするため)
-- チャットのウインドウは `chat` の 1 つだけ。`chat_agent` はイベントをこのウインドウにだけ送る。別の項目で開くと
-  `chat-item` イベントで同じウインドウの会話を始め直す
-- 既定では CLI を利用者の設定から隔離して起動する (MCP・フック・許可ルールを読ませない。Claude Code は
-  `--tools ""` でツールを持たせず `--no-session-persistence`、Codex は read-only でコマンド実行の道具を切る)。
-  クリップボードに仕込まれた指示でローカルのファイルを読ませないため。子プロセスは自分のプロセスグループで
-  起動し、止める時はグループごと止める。作業フォルダーは
-  `~/Library/Application Support/com.cyberneura.stashling/chat-workspace` (空) で、書き込みを禁じている
-- クローン後は `git submodule update --init` が必要
+- beckwell-ai-chat is an engine without a UI. It was ported from Kayoiji's textpad (the Rust `agent.rs` and
+  `src/lib/chat/*`). The comments in `chat_agent.rs` and `chat.svelte.ts` have been translated into English, so
+  compare with the port source by code rather than by comments
+- There is only one chat window, `chat`. `chat_agent` sends events only to this window. Opening chat for another item
+  restarts the conversation in the same window via the `chat-item` event
+- By default the CLI is started isolated from the user's settings (no MCP, hooks or permission rules are loaded;
+  Claude Code gets no tools with `--tools ""` and runs with `--no-session-persistence`, Codex runs read-only with the
+  command execution tools turned off). This is so that instructions planted in the clipboard cannot make it read
+  local files. The child process is started in its own process group and stopped as a whole group. The working
+  folder is `~/Library/Application Support/com.cyberneura.stashling/chat-workspace` (empty), and writing is forbidden
+- After cloning, `git submodule update --init` is required
 
-## リリース・ライセンス表記
+## Release and license notices
 
-- main の `src-tauri/Cargo.toml` の version (package.json と一致させる) が未リリースなら、push で GitHub Actions が
-  macOS の dmg (署名・公証) と Windows の NSIS インストーラー (署名なし) をビルドして Release を公開する (`.github/workflows/release.yml`)。修正 PR でも version を上げてマージする
-- 依存を足す・上げたら `pnpm notices` で THIRD-PARTY-NOTICES.txt を作り直してコミットする (CI が `--check` で検査する)。
-  vite の JS の bundle に新しいパッケージが入ると生成スクリプトが止まるので、`BUNDLED` に足す。
-  CSS やフォントだけを足すパッケージ (bootstrap-icons のような) は検出できないので、手で `BUNDLED` に足す
-- bundled な C ライブラリを持つ `*-sys` crate が増えると生成スクリプトが止まる。ライセンスを確かめて `NATIVE` に足す
-- macOS のアイコンは `icon.icns` に加えて `Assets.car` (アセットカタログ) を同梱し、Info.plist の `CFBundleIconName` で指す。
-  ICNS だけだと、macOS 27 のシステム設定の一覧で明るい台座の中に縮んで出る。作り直しは `scripts/build-macos-icon.sh`
-  (`src-tauri/icons/source/README.md`)
+- If the version in `src-tauri/Cargo.toml` on main (keep it equal to package.json) has not been released, a push
+  makes GitHub Actions build the macOS dmg (signed and notarized) and the Windows NSIS installer (unsigned) and
+  publish a Release (`.github/workflows/release.yml`). Fix PRs also bump the version before merging
+- After adding or upgrading dependencies, regenerate THIRD-PARTY-NOTICES.txt with `pnpm notices` and commit it (CI
+  checks it with `--check`).
+  The generator stops when a new package ends up in vite's JS bundle, so add it to `BUNDLED`.
+  Packages that only add CSS or fonts (like bootstrap-icons) cannot be detected, so add them to `BUNDLED` by hand
+- The generator also stops when a new `*-sys` crate with a bundled C library appears. Check its license and add it to
+  `NATIVE`
+- The macOS icon ships `Assets.car` (an asset catalog) in addition to `icon.icns`, referenced by `CFBundleIconName` in
+  Info.plist. With ICNS alone, it shows up shrunk inside a light platter in the System Settings lists on macOS 27.
+  Rebuild with `scripts/build-macos-icon.sh` (`src-tauri/icons/source/README.md`)
 
-## 開発
+## Development
 
 ```sh
 pnpm tauri dev
 cd src-tauri && cargo test
 cd src-tauri && cargo clippy --all-targets -- -D warnings
 pnpm check
-pnpm local-deploy   # 署名・公証して /Applications へ
+pnpm local-deploy   # sign, notarize and install to /Applications
 ```
 
-- 動作確認のスクリーンショットは `screencapture -x -o -l <windowid>`。dev のプロセス名は `stashling`
-- 通常ウインドウ (Chat / Tools / Buffer) は orca computer-use でバックグラウンド操作できる
-  (`--app pid:<pid> --window-id <id>`)。履歴パネル (nonactivating NSPanel) にはバックグラウンドのクリックが届かない。
-  パネルは ⌥⌘V の `osascript keystroke` で開き、キー操作 (↓, ⌘↵ 等) で確かめる
-- CLI の確認は `src-tauri/target/debug/stashling add ...` を直接実行し、DB
-  (`~/Library/Application Support/com.cyberneura.stashling/history.sqlite3`) を `sqlite3` で見る
-- Type (⌨) と ⌘V 貼り付けは前面のアプリにキーを送るので、自動テストしない
-- ⌘V 送出は Accessibility 許可が必要。dev バイナリと /Applications のアプリは別扱いで、それぞれ許可が要る
+- Take screenshots for manual checks with `screencapture -x -o -l <windowid>`. The dev process name is `stashling`
+- Normal windows (Chat / Tools / Buffer) can be operated in the background with orca computer-use
+  (`--app pid:<pid> --window-id <id>`). Background clicks do not reach the history panel (nonactivating NSPanel).
+  Open the panel with ⌥⌘V via `osascript keystroke` and check it with key operations (↓, ⌘↵, etc.)
+- To check the CLI, run `src-tauri/target/debug/stashling add ...` directly and inspect the DB
+  (`~/Library/Application Support/com.cyberneura.stashling/history.sqlite3`) with `sqlite3`
+- Type (⌨) and ⌘V paste send keys to the frontmost app, so they are not tested automatically
+- Sending ⌘V needs the Accessibility permission. The dev binary and the app in /Applications are treated separately
+  and each needs its own permission
 
-## コーディングルール
+## Coding rules
 
-- コードコメントは英語で、非自明な WHY だけを書く
-- UI 文言は英語
-- ダークテーマのみ
+- Everything in the repository is in English: documentation, code comments, doc comments, log / error messages and
+  UI text. The only exceptions are test data, quoted UI labels, and the literal Japanese the app handles (e.g. Japanese inputs and
+  expected values in tests, and Japanese trigger phrases in the skill description)
+- Code comments explain only the non-obvious WHY
+- Dark theme only

@@ -1,9 +1,11 @@
-//! チャットの AI (Claude Code、Codex、fm) を子プロセスとして起動し、標準入出力を画面と中継する。
-//! 出力の中身は解釈しない。Kayoiji の textpad の `agent.rs` (元は Astragal の `agent_process.rs`、どちらも
-//! Cyberneura、MIT) をほぼそのまま移植した。会話の相手のウインドウは 1 つ (`CHAT_WINDOW`) だけ。
+//! Starts the chat AI (Claude Code, Codex, fm) as a child process and relays its standard input and
+//! output to and from the screen. It does not interpret the content of the output. Ported almost
+//! unchanged from Kayoiji's textpad `agent.rs` (originally Astragal's `agent_process.rs`; both
+//! Cyberneura, MIT). There is only one window to converse with (`CHAT_WINDOW`).
 //!
-//! Claude Code と Codex は会話の間ずっと動かし、1 行の JSON をやり取りする。fm は 1 通ごとに起動し、
-//! 会話の続きは fm が書く記録のファイルで引き継ぐ。
+//! Claude Code and Codex keep running for the whole conversation and exchange one line of JSON at a
+//! time. fm is started for each message, and the conversation is carried over through the
+//! transcript file that fm writes.
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
@@ -19,16 +21,18 @@ use tauri::{AppHandle, Emitter, Manager};
 
 use crate::CHAT_WINDOW as WINDOW;
 
-/// 終了を促してから強制終了に切り替えるまでの猶予。
+/// Grace period between asking a process to exit and switching to a forced kill.
 const EXIT_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Claude Code に渡す設定。Bash をサンドボックスの中だけで動かし、使えない時は起動を断らせる。
-/// サンドボックスの外でのやり直しも許さない。サンドボックスの中のコマンドも、読むだけのもの以外は許可を聞かせる。
+/// Settings passed to Claude Code. Bash runs only inside the sandbox, and startup is refused when
+/// the sandbox is unavailable. Retrying outside the sandbox is not allowed either. Even inside the
+/// sandbox, every command other than read-only ones asks for permission.
 ///
-/// 起動するフォルダー (`cwd`) は Stashling の作業用の空フォルダー。サンドボックスは、既定では作業フォルダーへの
-/// 書き込みを通す。利用者の設定の許可ルール (`permissions.allow`) も、そのまま効く。どちらでも作業フォルダーを
-/// 書き換えられないように、作業フォルダーへの書き込みを、サンドボックス (`denyWrite`) とファイルのツール
-/// (`Edit` の deny。Write にも効く) の両方で禁じる。deny は許可ルールより優先される。
+/// The folder it starts in (`cwd`) is Stashling's empty working folder. By default the sandbox lets
+/// writes to the working folder through, and the permission rules in the user's settings
+/// (`permissions.allow`) also apply as they are. So that neither can rewrite the working folder,
+/// writes to it are forbidden both in the sandbox (`denyWrite`) and for the file tools (a deny on
+/// `Edit`, which also covers Write). deny takes precedence over the permission rules.
 fn claude_settings(cwd: &Path) -> String {
     let cwd = cwd.to_string_lossy();
     serde_json::json!({
@@ -39,7 +43,7 @@ fn claude_settings(cwd: &Path) -> String {
             "autoAllowBashIfSandboxed": false,
             "filesystem": { "denyWrite": [cwd] },
         },
-        // 許可ルールのパスは、先頭の `//` が絶対パスを表す。
+        // In permission rule paths, a leading `//` denotes an absolute path.
         "permissions": { "deny": [format!("Edit(/{cwd}/**)")] },
     })
     .to_string()
@@ -50,7 +54,7 @@ const EVENT_CHUNK: &str = "agent_chunk";
 const EVENT_STDERR: &str = "agent_stderr";
 const EVENT_EXIT: &str = "agent_exit";
 
-/// 会話の間ずっと動かす AI。
+/// An AI that keeps running for the whole conversation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Agent {
@@ -60,43 +64,47 @@ pub enum Agent {
 
 struct Process {
     child: Child,
-    /// fm は、プロンプトを書いたら標準入力を閉じるので持たない。
+    /// fm does not hold one, because standard input is closed after the prompt is written.
     stdin: Option<Arc<Mutex<ChildStdin>>>,
 }
 
 #[derive(Default)]
 struct Processes {
     map: HashMap<u32, Process>,
-    /// これまでに受け付けた最大の ID。画面を読み込み直しても ID を使い回さないように、画面はこの次から番号を付ける。
-    /// 使い回すと、前のプロセスの残りのイベントが新しい会話に混ざる。
+    /// The highest ID accepted so far. The screen numbers from the next one so that IDs are not
+    /// reused even after the screen reloads. If they were reused, leftover events from the previous
+    /// process would mix into the new conversation.
     highest_id: u32,
-    /// 全部を止めるたびに進める。読み込み直す前の画面が送った、処理待ちの起動の指示を断るため。
+    /// Advanced every time everything is stopped. Used to refuse pending start requests sent by the
+    /// screen before it reloaded.
     generation: u64,
-    /// 終了を待っているスレッド。アプリが終わる時に待って、強制終了まで済ませる。
+    /// Threads waiting for exit. Waited on when the app quits, so that forced kills are carried
+    /// through.
     reaping: Vec<JoinHandle<()>>,
-    /// 止めるように言われた ID。起動の指示と止める指示は別々に届くので、止める指示が先に着くことがある。
-    /// 後から着いた起動を断らないと、画面が止めたつもりのプロセスが動き続ける。ID は使い回されない。
+    /// IDs that were asked to stop. Start and stop requests arrive separately, so the stop request
+    /// can arrive first. Unless a start that arrives later is refused, a process the screen
+    /// believes it stopped keeps running. IDs are never reused.
     stopped: HashSet<u32>,
 }
 
 struct Shared {
-    /// AI を起動するディレクトリ (空の作業フォルダー)。
+    /// The directory the AI is started in (an empty working folder).
     cwd: PathBuf,
-    /// fm の会話の記録を置くディレクトリ。
+    /// The directory where fm's conversation transcripts are kept.
     transcripts: PathBuf,
     processes: Mutex<Processes>,
 }
 
-/// 起動した AI のプロセス。出力を読むスレッドと共有する。
+/// A started AI process. Shared with the thread that reads its output.
 #[derive(Clone)]
 pub struct Agents(Arc<Shared>);
 
-/// 子プロセスの出力と終了。画面には、同じ名前のイベントで渡す。
+/// Output and exit of a child process. Passed to the screen as events of the same name.
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum Event {
-    /// 標準出力の 1 行 (JSON)。
+    /// One line of standard output (JSON).
     Line { id: u32, line: String },
-    /// 標準出力の文章の続き。
+    /// A continuation of the text on standard output.
     Chunk { id: u32, text: String },
     Stderr { id: u32, line: String },
     Exit { id: u32, code: Option<i32> },
@@ -122,7 +130,7 @@ struct Exit {
     code: Option<i32>,
 }
 
-/// 出来事を、エディターのウインドウにイベントとして渡す。
+/// Forwards what happened to the editor window as events.
 fn window_sink(app: &AppHandle) -> Sink {
     let app = app.clone();
     Arc::new(move |event| {
@@ -140,15 +148,15 @@ fn window_sink(app: &AppHandle) -> Sink {
 pub struct Reset {
     highest_id: u32,
     generation: u64,
-    /// AI を起動するディレクトリ。画面に出す。
+    /// The directory the AI is started in. Shown on screen.
     cwd: String,
 }
 
 fn send_sigterm(child: &Child) {
     #[cfg(unix)]
-    // SAFETY: 自分が起動して、まだ待ち終えていない子プロセスのプロセスグループに、シグナルを送るだけ。
-    // 子は自分のプロセスグループの長として起動している (`launch`)。グループに送ると、AI が起動した
-    // コマンドや MCP サーバーも一緒に止まる。
+    // SAFETY: Only sends a signal to the process group of a child process we started and have not
+    // finished waiting for. The child is started as the leader of its own process group (`launch`).
+    // Sending to the group also stops the commands and MCP servers the AI started.
     unsafe {
         libc::kill(-(child.id() as libc::pid_t), libc::SIGTERM);
     }
@@ -167,15 +175,17 @@ fn wait_exit(child: &mut Child, timeout: Duration) -> Option<ExitStatus> {
     }
 }
 
-/// SIGTERM を送った後の子プロセスを片付ける。猶予の間に終わらなければ SIGKILL する。
-/// SIGKILL では、Claude Code が実行中のツールのコマンドを止められず、そのコマンドが残る。
-/// アプリの終了がこの関数を待つので、どの待ちにも上限を付ける。
+/// Cleans up a child process after SIGTERM has been sent. If it does not exit within the grace
+/// period, it is sent SIGKILL. Killing only the CLI would leave the commands its tools are running
+/// behind, so the whole process group is killed. App exit waits for this function, so every wait
+/// has an upper bound.
 fn reap(mut child: Child) {
     let group = child.id();
     let deadline = Instant::now() + EXIT_TIMEOUT;
     let leader_exited = wait_exit(&mut child, EXIT_TIMEOUT).is_some();
-    // 先頭のプロセス (CLI) が終わっても、SIGTERM を無視するツールや MCP サーバーがグループに残ることがある。
-    // 猶予の間に消えなければ、グループごと強制終了する。
+    // Even after the leading process (the CLI) exits, tools or MCP servers that ignore SIGTERM may
+    // remain in the group. If they do not disappear within the grace period, the whole group is
+    // killed.
     while group_alive(group) && Instant::now() < deadline {
         thread::sleep(Duration::from_millis(50));
     }
@@ -194,10 +204,10 @@ fn reap(mut child: Child) {
     });
 }
 
-/// プロセスグループにまだプロセスがいるか。
+/// Whether any process is still in the process group.
 fn group_alive(group: u32) -> bool {
     #[cfg(unix)]
-    // SAFETY: シグナル 0 は届くかを確かめるだけで、何も送らない。
+    // SAFETY: Signal 0 only checks whether it can be delivered and sends nothing.
     return unsafe { libc::kill(-(group as libc::pid_t), 0) } == 0;
     #[cfg(not(unix))]
     {
@@ -206,13 +216,14 @@ fn group_alive(group: u32) -> bool {
     }
 }
 
-/// 先頭のプロセスが終わった後のグループを片付ける。SIGTERM で終わらなければ、猶予の後に強制終了する。
+/// Cleans up the group after the leading process has exited. If SIGTERM does not end it, it is
+/// killed after the grace period.
 fn end_group(group: u32) {
     if !group_alive(group) {
         return;
     }
     #[cfg(unix)]
-    // SAFETY: 自分が起動したプロセスのグループに、終了を促すシグナルを送るだけ。
+    // SAFETY: Only sends a signal asking the group of a process we started to exit.
     unsafe {
         libc::kill(-(group as libc::pid_t), libc::SIGTERM);
     }
@@ -227,7 +238,7 @@ fn end_group(group: u32) {
 
 fn kill_group(group: u32) {
     #[cfg(unix)]
-    // SAFETY: 自分が起動したプロセスのグループ (`launch` でグループの長にしている) を強制終了する。
+    // SAFETY: Kills the group of a process we started (made the group leader in `launch`).
     unsafe {
         libc::kill(-(group as libc::pid_t), libc::SIGKILL);
     }
@@ -235,7 +246,8 @@ fn kill_group(group: u32) {
     let _ = group;
 }
 
-/// 一覧から外したプロセスを終わらせる。終了は、呼び出し元を待たせないように別のスレッドで待つ。
+/// Ends a process that was removed from the list. Its exit is awaited on a separate thread so that
+/// the caller does not wait.
 fn terminate(processes: &mut Processes, process: Process) {
     send_sigterm(&process.child);
     processes.reaping.retain(|handle| !handle.is_finished());
@@ -263,14 +275,15 @@ impl Agents {
         self.0.transcripts.join(format!("{conversation}.json"))
     }
 
-    /// AI を起動するフォルダーの、リンクを解いたパス。無ければ作る。
+    /// The resolved (link-free) path of the folder the AI is started in. Created if missing.
     fn working_directory(&self) -> Result<PathBuf, String> {
         fs::create_dir_all(&self.0.cwd)
             .and_then(|()| fs::canonicalize(&self.0.cwd))
             .map_err(|error| format!("Could not open the working folder: {error}"))
     }
 
-    /// fm に 1 通を送るコマンド。その会話の記録があれば、続きにする。
+    /// The command that sends one message to fm. If a transcript of the conversation exists, it
+    /// continues from it.
     fn fm_command(&self, conversation: u32, instructions: &str) -> Result<Command, String> {
         fs::create_dir_all(&self.0.transcripts)
             .map_err(|error| format!("Could not create the folder for conversation transcripts: {error}"))?;
@@ -282,7 +295,8 @@ impl Agents {
         Ok(command)
     }
 
-    /// アプリが終わる時に呼ぶ。終了を待つスレッドを残したまま終わると、SIGKILL まで進まない。
+    /// Called when the app quits. If the app exits while threads waiting for exit remain, they
+    /// never get to SIGKILL.
     pub fn stop_all_and_wait(&self) {
         let handles = {
             let mut processes = self.0.processes.lock().expect("agent lock");
@@ -295,12 +309,13 @@ impl Agents {
         let _ = fs::remove_dir_all(&self.0.transcripts);
     }
 
-    /// チャットのウインドウを閉じた時に呼ぶ。閉じた後もプロセスが動き続けないようにする。
+    /// Called when the chat window is closed, so that processes do not keep running after it
+    /// closes.
     pub fn close_all(&self) {
         let _ = self.reset();
     }
 
-    /// 動いているプロセスを全部止めて、会話の記録も消す。
+    /// Stops every running process and also deletes the conversation transcripts.
     fn reset(&self) -> Reset {
         let mut processes = self.0.processes.lock().expect("agent lock");
         stop_all(&mut processes);
@@ -328,17 +343,18 @@ impl Agents {
             .map_err(|error| format!("Could not send to the AI: {error}"))
     }
 
-    /// ここで止めたプロセスには、終わった知らせを送らない。止めた側 (画面) が自分で状態を直す。
-    /// 読み込み直す前の画面が送った止める指示 (`generation` が古い) は捨てる。捨てないと、読み込み直した
-    /// 画面が同じ番号で起動したプロセスに当たる。
+    /// No exit notification is sent for processes stopped here. The side that stopped them (the
+    /// screen) fixes its own state. Stop requests sent by the screen before it reloaded (with an
+    /// old `generation`) are discarded. Otherwise they would hit a process the reloaded screen
+    /// started with the same number.
     fn stop(&self, id: u32, generation: u64) {
         let mut processes = self.0.processes.lock().expect("agent lock");
         if generation != processes.generation {
             return;
         }
         processes.stopped.insert(id);
-        // 起動する前に止めた ID も、使った ID に数える。数えないと、画面を読み込み直した後にその ID が
-        // もう一度使われて、起動を断ってしまう。
+        // IDs stopped before they were started also count as used. Otherwise, after the screen
+        // reloads, the ID would be used again and its start would be refused.
         processes.highest_id = processes.highest_id.max(id);
         if let Some(process) = processes.map.remove(&id) {
             terminate(&mut processes, process);
@@ -346,13 +362,13 @@ impl Agents {
     }
 }
 
-/// 画面が初めに呼ぶ。読み込み直す前の画面が起動したプロセスが残っていれば終わらせる。
+/// Called first by the screen. Ends any processes started by the screen before it reloaded.
 #[tauri::command]
 pub async fn agent_reset(app: AppHandle) -> Result<Reset, String> {
     Ok(app.state::<Agents>().reset())
 }
 
-/// 読み取りの切れ目で分かれた UTF-8 の文字を、次の読み取りとつないでから渡す。
+/// Joins a UTF-8 character split at a read boundary with the next read before passing it on.
 #[derive(Default)]
 struct Utf8Chunks {
     pending: Vec<u8>,
@@ -363,9 +379,10 @@ impl Utf8Chunks {
         self.pending.extend_from_slice(bytes);
         let complete = match std::str::from_utf8(&self.pending) {
             Ok(_) => self.pending.len(),
-            // 末尾が文字の途中で切れている。続きを待つ。
+            // The end is cut off in the middle of a character. Wait for the rest.
             Err(error) if error.error_len().is_none() => error.valid_up_to(),
-            // 途中に不正なバイトがある。待っても直らないので、置き換えて渡す。
+            // There is an invalid byte in the middle. Waiting will not fix it, so replace it and
+            // pass it on.
             Err(_) => self.pending.len(),
         };
         let text = String::from_utf8_lossy(&self.pending[..complete]).into_owned();
@@ -374,7 +391,8 @@ impl Utf8Chunks {
     }
 }
 
-/// 色などのエスケープシーケンスを落とす。fm も Codex も、端末でなくてもエラーに色を付ける。
+/// Strips escape sequences such as colors. Both fm and Codex color their errors even when not
+/// writing to a terminal.
 fn strip_ansi(text: &str) -> String {
     let mut plain = String::with_capacity(text.len());
     let mut chars = text.chars();
@@ -394,7 +412,8 @@ fn strip_ansi(text: &str) -> String {
     plain
 }
 
-/// 行ごとに読む。不正な UTF-8 が 1 行混ざっただけで中継を止めないように、行ごとに置き換える。
+/// Reads line by line, replacing invalid UTF-8 per line so that a single bad line does not stop the
+/// relay.
 fn for_each_line(reader: impl Read, mut on_line: impl FnMut(String)) {
     let mut reader = BufReader::new(reader);
     let mut buffer = Vec::new();
@@ -428,11 +447,12 @@ fn for_each_chunk(mut reader: impl Read, mut on_chunk: impl FnMut(String)) {
     }
 }
 
-/// Claude Code を、1 行の JSON をやり取りする形で起動する引数。
+/// Arguments that start Claude Code in a mode that exchanges one line of JSON at a time.
 ///
-/// `inherit` が false (既定) の時は、利用者の設定 (`--setting-sources ""`) も MCP サーバー (`--strict-mcp-config`) も
-/// 読ませない。利用者の設定には、サンドボックスの外で動くものがある (MCP のツール、フック、サンドボックスから
-/// 外したコマンド)。読ませると、`claude_settings` の書き込みの禁止はそれらに届かない。
+/// When `inherit` is false (the default), neither the user's settings (`--setting-sources ""`) nor
+/// MCP servers (`--strict-mcp-config`) are loaded. The user's settings include things that run
+/// outside the sandbox (MCP tools, hooks, commands excluded from the sandbox). If they were loaded,
+/// the write ban in `claude_settings` would not reach them.
 fn claude_arguments(instructions: &str, cwd: &Path, model: &str, inherit: bool) -> Vec<String> {
     let settings = claude_settings(cwd);
     let mut arguments: Vec<String> = [
@@ -444,12 +464,12 @@ fn claude_arguments(instructions: &str, cwd: &Path, model: &str, inherit: bool) 
         "stream-json",
         "--verbose",
         "--include-partial-messages",
-        // ツールの許可は、標準入出力で画面に聞く。
+        // Tool permissions are asked of the screen over standard input and output.
         "--permission-prompt-tool",
         "stdio",
         "--settings",
         &settings,
-        // 利用者の既定が auto などでも、許可を画面に聞かせる。
+        // Ask the screen for permission even if the user's default is auto or similar.
         "--permission-mode",
         "default",
     ]
@@ -459,26 +479,29 @@ fn claude_arguments(instructions: &str, cwd: &Path, model: &str, inherit: bool) 
     if !instructions.is_empty() {
         arguments.extend(["--append-system-prompt".to_string(), instructions.to_string()]);
     }
-    // 空なら、Claude Code の既定のモデルに任せる。
+    // If empty, leave it to Claude Code's default model.
     if !model.is_empty() {
         arguments.extend(["--model".to_string(), model.to_string()]);
     }
     if !inherit {
         arguments.extend(["--setting-sources", "", "--strict-mcp-config"].map(String::from));
-        // クリップボードの項目について話すだけなので、組み込みのツールは渡さない。読み取り専用と判定された
-        // Bash は承認なしで動き、サンドボックスも読み取りは制限しないので、貼り付けた文章に仕込まれた指示で
-        // ローカルのファイルを読まれ得る。会話はディスクに残さない (送った本文が CLI 側に残らないように)。
+        // It only talks about a clipboard item, so no built-in tools are given. Bash judged
+        // read-only runs without approval, and the sandbox does not restrict reads either, so
+        // instructions planted in pasted text could make it read local files. The conversation is
+        // not kept on disk (so the text sent does not remain on the CLI side).
         arguments.extend(["--tools", "", "--no-session-persistence"].map(String::from));
     }
     arguments
 }
 
-/// 利用者のふだんの設定で動かさない時に切る、Codex の機能。app-server は、利用者の設定ファイルも許可ルール
-/// (`~/.codex/rules`) も必ず読む (読ませない方法が無い)。Codex は、許可ルールに合うコマンドを、読むだけの
-/// サンドボックスでも外で実行する (0.171 で、`git switch -c` が通るのを確かめた)。そのため、コマンドを実行する
-/// 道具そのものを切る。フック、プラグイン、アプリ連携、ブラウザーやコンピューターの操作、サブエージェントも、
-/// サンドボックスの外で動くので切る。
-/// 知らない名前を渡すと Codex は起動を断る (名前が変わった版では、緩む側ではなく、起動しない側に倒れる)。
+/// Codex features turned off when it is not run with the user's usual settings. app-server always
+/// reads the user's config file and permission rules (`~/.codex/rules`); there is no way to prevent
+/// it. Codex runs commands that match the permission rules outside the sandbox, even in a read-only
+/// sandbox (confirmed with `git switch -c` on 0.171). So the command execution tool itself is
+/// turned off. Hooks, plugins, app integrations, browser and computer use, and subagents also run
+/// outside the sandbox, so they are turned off too. Codex refuses to start when given an unknown
+/// name (in a version where a name changed, it fails toward not starting rather than toward
+/// loosening).
 const CODEX_ISOLATED_FEATURES: [&str; 12] = [
     "shell_tool",
     "unified_exec",
@@ -494,8 +517,9 @@ const CODEX_ISOLATED_FEATURES: [&str; 12] = [
     "multi_agent_v2",
 ];
 
-/// Codex のサンドボックス・指示・モデルは、起動した後の `thread/start` で画面が渡す。
-/// `mcp_servers` は、利用者の設定を読ませない時に止める MCP サーバーの名前。
+/// Codex's sandbox, instructions and model are passed by the screen in `thread/start` after
+/// startup. `mcp_servers` are the names of the MCP servers to stop when the user's settings are not
+/// loaded.
 fn codex_arguments(inherit: bool, mcp_servers: &[String]) -> Vec<String> {
     let mut arguments: Vec<String> = ["codex", "app-server"].into_iter().map(String::from).collect();
     if inherit {
@@ -504,20 +528,24 @@ fn codex_arguments(inherit: bool, mcp_servers: &[String]) -> Vec<String> {
     for feature in CODEX_ISOLATED_FEATURES {
         arguments.extend(["--disable".to_string(), feature.to_string()]);
     }
-    // 設定ファイルの `notify` のプログラムは、フックを切っても、ターンが終わるたびにサンドボックスの外で起動する。
+    // The `notify` program in the config file runs outside the sandbox at the end of every turn,
+    // even with hooks turned off.
     arguments.extend(["-c".to_string(), "notify=[]".to_string()]);
-    // MCP サーバーは、機能を切っても、`mcp_servers={}` で上書きしても残る。名前ごとに止める。
+    // MCP servers remain even with the feature turned off or overridden with `mcp_servers={}`. Stop
+    // them one by one by name.
     for server in mcp_servers {
         arguments.extend(["-c".to_string(), format!("mcp_servers.{server}.enabled=false")]);
     }
     arguments
 }
 
-/// Codex の設定ファイルに登録されている MCP サーバーの名前。設定ファイルが無ければ空。
-/// 読めない時や、`-c` に書けない名前がある時は、止め損ねたまま起動しないようにエラーにする。
+/// Names of the MCP servers registered in Codex's config file. Empty if there is no config file. If
+/// it cannot be read, or a name cannot be written in `-c`, return an error so that it does not
+/// start with a server left running.
 ///
-/// Codex が実際に読む設定は、ここで読むものと違うことがある (ログインシェルが `CODEX_HOME` を変える場合など)。
-/// 止め損ねは、起動した後に画面の側が Codex に MCP サーバーの一覧を聞いて確かめる (`requireNoMcpTools`)。
+/// The config Codex actually reads may differ from what is read here (for example when the login
+/// shell changes `CODEX_HOME`). A server left running is checked for after startup by the screen,
+/// which asks Codex for its list of MCP servers (`requireNoMcpTools`).
 fn codex_mcp_servers(config: &Path) -> Result<Vec<String>, String> {
     let text = match fs::read_to_string(config) {
         Ok(text) => text,
@@ -538,7 +566,7 @@ fn codex_mcp_servers(config: &Path) -> Result<Vec<String>, String> {
     Ok(names)
 }
 
-/// Codex の設定ファイルの場所。
+/// Location of Codex's config file.
 fn codex_config() -> PathBuf {
     std::env::var_os("CODEX_HOME")
         .map(PathBuf::from)
@@ -549,7 +577,8 @@ fn codex_config() -> PathBuf {
 
 fn fm_arguments(transcript: &Path, resume: bool, instructions: &str) -> Vec<String> {
     let transcript = transcript.to_string_lossy().into_owned();
-    // プロンプトは標準入力で渡す。引数のプロンプトと標準入力を併用すると、fm は標準入力を黙って捨てる。
+    // The prompt is passed on standard input. If a prompt argument is combined with standard input,
+    // fm silently discards standard input.
     let mut arguments = vec!["respond".to_string(), "--save-transcript".to_string(), transcript.clone()];
     if resume {
         arguments.extend(["--resume".to_string(), transcript]);
@@ -559,18 +588,19 @@ fn fm_arguments(transcript: &Path, resume: bool, instructions: &str) -> Vec<Stri
     arguments
 }
 
-/// 利用者のログインシェル。
+/// The user's login shell.
 fn login_shell() -> PathBuf {
     std::env::var_os("SHELL").map_or_else(|| PathBuf::from("/bin/zsh"), PathBuf::from)
 }
 
-/// Claude Code と Codex は node で動く。入力メソッドから起動されたこのアプリの PATH には、利用者が入れた
-/// コマンドの場所が無いので、ログインシェル越しに起動して利用者の PATH で探させる。シェルの設定ファイルが
-/// 何か出力しても JSON に混ざらないように、標準入出力を退避してから読み込ませる。コマンドと引数は `"$@"` で
-/// 渡すので、シェルには解釈させない。
+/// Claude Code and Codex run on node. The PATH of this app, started from the input method, does not
+/// include where the user installed commands, so they are started through the login shell to be
+/// found on the user's PATH. Standard input and output are set aside before the shell's config
+/// files are loaded, so that anything they print does not mix into the JSON. The command and
+/// arguments are passed as `"$@"`, so the shell does not interpret them.
 ///
-/// 下のスクリプトは sh の書き方なので、それで動かないシェル (fish など) の時は zsh を使う。直接起動すると、
-/// このアプリの PATH では必ず見つからない。
+/// The script below is written for sh, so zsh is used for shells it does not work in (fish and the
+/// like). Started directly, the command would never be found on this app's PATH.
 fn login_shell_command(shell: &Path, cwd: &Path, arguments: &[String]) -> Command {
     let known = matches!(shell.file_name().and_then(|name| name.to_str()), Some("zsh" | "bash" | "ksh" | "sh"));
     let shell = if known { shell } else { Path::new("/bin/zsh") };
@@ -594,14 +624,15 @@ fn login_shell_command(shell: &Path, cwd: &Path, arguments: &[String]) -> Comman
 }
 
 enum Output {
-    /// 1 行の JSON。標準エラーも、届いた時に画面へ渡す。
+    /// One line of JSON. Standard error is also passed to the screen as it arrives.
     Lines,
-    /// 答えの文章そのまま。標準エラーは、失敗で終わった時だけ画面へ渡す。
+    /// The answer text as is. Standard error is passed to the screen only when it ends in failure.
     Text,
 }
 
 impl Agents {
-    /// 子プロセスを起動して一覧に入れ、出力の中継を始める。`input` があれば、標準入力に書いて閉じる。
+    /// Starts a child process, adds it to the list, and starts relaying its output. If `input` is
+    /// given, it is written to standard input, which is then closed.
     fn launch(
         &self,
         id: u32,
@@ -613,8 +644,9 @@ impl Agents {
     ) -> Result<(), String> {
         let state = &self.0;
         fs::create_dir_all(&state.cwd).map_err(|error| format!("Could not create the working folder: {error}"))?;
-        // 世代を確かめてから一覧に入れるまで、ロックを持ち続ける。起動してから入れるまでの間に全部を止める処理が
-        // 走ると、一覧に無いそのプロセスを止められない。
+        // Hold the lock from checking the generation until the process is in the list. If stopping
+        // everything ran between starting the process and adding it, the process, not yet in the
+        // list, could not be stopped.
         let (stdin, stdout, stderr) = {
             let mut processes = state.processes.lock().expect("agent lock");
             if generation != processes.generation {
@@ -653,7 +685,8 @@ impl Agents {
         };
 
         if let Some(input) = input {
-            // 書き終えたら閉じる (`stdin` を手放す)。閉じないと、fm は入力の終わりを待ち続ける。
+            // Close it once written (drop `stdin`). Otherwise fm keeps waiting for the end of
+            // input.
             thread::spawn(move || {
                 let mut stdin = stdin.lock().expect("stdin lock");
                 let _ = stdin.write_all(input.as_bytes());
@@ -683,12 +716,14 @@ impl Agents {
                 Output::Lines => for_each_line(stdout, |line| sink(Event::Line { id, line })),
                 Output::Text => for_each_chunk(stdout, |text| sink(Event::Chunk { id, text })),
             }
-            // 標準出力が閉じても、プロセスが動いていることがある。終わったのを確かめるまで一覧に残して止められる
-            // ようにし、猶予を過ぎたらここから終わらせる。
+            // The process may still be running after standard output closes. Keep it in the list,
+            // so it can be stopped, until it is confirmed to have exited, and end it from here once
+            // the grace period passes.
             let deadline = Instant::now() + EXIT_TIMEOUT;
             let code = loop {
                 let mut processes = state.processes.lock().expect("agent lock");
-                // 一覧に無ければ、止めた側が片付けている。終わった知らせも送らない。
+                // If it is not in the list, the side that stopped it is cleaning up. Do not send an
+                // exit notification either.
                 let Some(process) = processes.map.get_mut(&id) else {
                     return;
                 };
@@ -696,8 +731,9 @@ impl Agents {
                     Ok(Some(status)) => {
                         let group = process.child.id();
                         processes.map.remove(&id);
-                        // 自分で終わった CLI でも、ツールや MCP サーバーをグループに残していることがある。
-                        // 一覧から外すと止める手段が無くなるので、ここで片付けを始める。
+                        // Even a CLI that exited on its own may leave tools or MCP servers in the
+                        // group. Removing it from the list leaves no way to stop them, so start
+                        // cleaning up here.
                         processes.reaping.retain(|handle| !handle.is_finished());
                         processes.reaping.push(thread::spawn(move || end_group(group)));
                         break status.code();
@@ -713,8 +749,9 @@ impl Agents {
                 drop(processes);
                 thread::sleep(Duration::from_millis(50));
             };
-            // 貯めた標準エラーを渡すのは、文章のやり取りが失敗で終わった時だけ。JSON のやり取りでは届いた時に
-            // 渡してあるので、標準エラーが閉じるのを待たない (孫プロセスが持ったままだと、閉じない)。
+            // Buffered standard error is passed only when a text exchange ends in failure. For JSON
+            // exchanges it was already passed as it arrived, so do not wait for standard error to
+            // close (it does not close while a grandchild process holds it).
             if !live && code != Some(0) {
                 for line in errors.join().unwrap_or_default() {
                     sink(Event::Stderr {
@@ -729,9 +766,10 @@ impl Agents {
     }
 }
 
-/// Claude Code か Codex を起動する。`instructions` は Claude Code のシステムプロンプトに足し、
-/// `model` は Claude Code のモデルにする (Codex には、どちらも画面が `thread/start` で渡す)。
-/// `inherit` が false (既定) の時は、利用者の CLI の設定を読ませずに起動する。
+/// Starts Claude Code or Codex. `instructions` is appended to Claude Code's system prompt, and
+/// `model` becomes Claude Code's model (for Codex, the screen passes both in `thread/start`). When
+/// `inherit` is false (the default), it starts isolated from the user's CLI settings: Claude Code
+/// does not load them, and Codex reads its config file but the features that come from it are off.
 #[tauri::command]
 pub async fn agent_start(
     app: AppHandle,
@@ -744,7 +782,8 @@ pub async fn agent_start(
 ) -> Result<(), String> {
     let agents = app.state::<Agents>();
     let arguments = match agent {
-        // 設定に書くのは実際のパス。リンクを通したパスでは、サンドボックスの禁止が当たらない。
+        // The settings get the real path. With a path through a link, the sandbox's ban does not
+        // apply.
         Agent::Claude => claude_arguments(&instructions, &agents.working_directory()?, model.trim(), inherit),
         Agent::Codex if inherit => codex_arguments(true, &[]),
         Agent::Codex => codex_arguments(false, &codex_mcp_servers(&codex_config())?),
@@ -753,8 +792,8 @@ pub async fn agent_start(
     agents.launch(id, generation, command, Output::Lines, None, window_sink(&app))
 }
 
-/// fm に 1 通を送る。答えは `agent_chunk` で届き、終わると `agent_exit` が届く。
-/// `conversation` が同じ間は、前の会話の続きになる。
+/// Sends one message to fm. The answer arrives as `agent_chunk`, and `agent_exit` arrives when it
+/// ends. While `conversation` stays the same, it continues the previous conversation.
 #[tauri::command]
 pub async fn agent_respond(
     app: AppHandle,
@@ -769,7 +808,7 @@ pub async fn agent_respond(
     agents.launch(id, generation, command, Output::Text, Some(prompt), window_sink(&app))
 }
 
-/// JSON 1 行を標準入力に書く。JSON は画面が組み立てる。
+/// Writes one line of JSON to standard input. The JSON is built by the screen.
 #[tauri::command]
 pub async fn agent_write(app: AppHandle, id: u32, line: String) -> Result<(), String> {
     app.state::<Agents>().write(id, &line)
@@ -803,7 +842,7 @@ mod tests {
         assert_eq!(settings["sandbox"]["failIfUnavailable"], true);
         assert_eq!(settings["sandbox"]["allowUnsandboxedCommands"], false);
         assert_eq!(settings["sandbox"]["autoAllowBashIfSandboxed"], false);
-        // 控えのフォルダーは、利用者の許可ルールがあっても書き換えられない。
+        // The backup folder cannot be rewritten even with the user's permission rules.
         assert_eq!(
             settings["sandbox"]["filesystem"]["denyWrite"],
             serde_json::json!(["/Users/me/Application Support/textpad"])
@@ -877,11 +916,11 @@ mod tests {
         assert!(isolated.windows(2).any(|pair| pair == ["--setting-sources", ""]));
         assert!(has(&isolated, "--strict-mcp-config"));
         assert!(!has(&inherited, "--setting-sources") && !has(&inherited, "--strict-mcp-config"));
-        // 既定ではツールを持たせず、会話も保存させない。
+        // By default, it gets no tools and the conversation is not saved.
         assert!(isolated.windows(2).any(|pair| pair == ["--tools", ""]));
         assert!(has(&isolated, "--no-session-persistence"));
         assert!(!has(&inherited, "--tools") && !has(&inherited, "--no-session-persistence"));
-        // どちらでも、控えのフォルダーへの書き込みの禁止は渡す。
+        // Either way, the write ban on the backup folder is passed.
         assert!(has(&isolated, "--settings") && has(&inherited, "--settings"));
     }
 
@@ -925,7 +964,8 @@ mod tests {
         names.sort();
         assert_eq!(names, ["memento-mcp", "node_repl"]);
         assert_eq!(codex_mcp_servers(&dir.join("missing.toml")), Ok(Vec::new()));
-        // 止められない名前や読めない設定では、止め損ねたまま起動しない。
+        // With a name that cannot be stopped or a config that cannot be read, do not start with a
+        // server left running.
         assert!(codex_mcp_servers(&odd).is_err());
         assert!(codex_mcp_servers(&broken).is_err());
     }
@@ -947,7 +987,7 @@ mod tests {
         let bytes = "猫は静か".as_bytes();
         let mut chunks = Utf8Chunks::default();
 
-        // Act: 「は」の途中 (4 バイト目) で切る。
+        // Act: cut in the middle of "は" (at the 4th byte).
         let first = chunks.push(&bytes[..4]);
         let second = chunks.push(&bytes[4..]);
 
@@ -978,13 +1018,14 @@ mod tests {
         // Act
         let command = login_shell_command(Path::new("/bin/zsh"), Path::new("/tmp/work dir"), &arguments);
 
-        // Assert: 引数はシェルの文字列に埋め込まれず、位置引数のまま渡る。
+        // Assert: the arguments are not embedded in the shell string and are passed as positional
+        // arguments.
         let passed: Vec<String> = command.get_args().map(|argument| argument.to_string_lossy().into_owned()).collect();
         assert_eq!(&passed[passed.len() - 3..], ["/tmp/work dir", "claude", "a b; rm -rf /"]);
         assert!(!passed[1].contains("rm -rf"));
     }
 
-    /// 出来事を集める受け口。
+    /// A receiver that collects events.
     fn collector() -> (Sink, Arc<Mutex<Vec<Event>>>) {
         let events = Arc::new(Mutex::new(Vec::new()));
         let collected = Arc::clone(&events);
@@ -992,7 +1033,8 @@ mod tests {
         (sink, events)
     }
 
-    /// 条件に合う出来事が届くまで待って、それまでに届いた出来事を返す。
+    /// Waits until an event matching the condition arrives and returns the events received until
+    /// then.
     fn wait_for(events: &Arc<Mutex<Vec<Event>>>, found: impl Fn(&Event) -> bool) -> Vec<Event> {
         let deadline = Instant::now() + Duration::from_secs(20);
         loop {
@@ -1023,7 +1065,8 @@ mod tests {
 
     #[test]
     fn a_line_written_to_the_process_comes_back_as_an_event() {
-        // Arrange: 書かれた行をそのまま返すプロセスを、ログインシェル越しに起動する。
+        // Arrange: start a process that echoes back the lines written to it, through the login
+        // shell.
         let (agents, dir) = agents("lines");
         let (sink, events) = collector();
         let command = login_shell_command(Path::new("/bin/sh"), &dir, &["cat".to_string()]);
@@ -1056,7 +1099,7 @@ mod tests {
         agents.launch(1, 0, command, Output::Lines, None, sink).expect("launched");
         let seen = wait_for(&events, exited);
 
-        // シェルの設定ファイルの出力は混ざらず、コマンドの出力だけが届く。
+        // Output from the shell's config files does not mix in; only the command's output arrives.
         let [Event::Line { line, .. }, Event::Exit { code: Some(0), .. }] = seen.as_slice() else {
             panic!("unexpected events: {seen:?}");
         };
@@ -1068,7 +1111,8 @@ mod tests {
 
     #[test]
     fn text_output_is_passed_on_and_errors_are_reported_when_the_process_fails() {
-        // Arrange: 標準入力をそのまま答えとして書き、エラーを書いて失敗するプロセス。
+        // Arrange: a process that writes its standard input back as the answer, writes an error,
+        // and fails.
         let (agents, _) = agents("text-failure");
         let (sink, events) = collector();
         let command = shell("cat; echo 'model unavailable' >&2; exit 3");
@@ -1079,7 +1123,7 @@ mod tests {
             .expect("launched");
         let seen = wait_for(&events, exited);
 
-        // Assert: 入力を閉じるので cat が終わり、エラーは終了の知らせより先に届く。
+        // Assert: input is closed so cat ends, and the error arrives before the exit notification.
         assert_eq!(
             seen,
             [
@@ -1119,7 +1163,7 @@ mod tests {
 
     #[test]
     fn a_start_that_arrives_after_its_stop_is_refused() {
-        // Arrange: 起動の指示より先に、止める指示が着く。
+        // Arrange: the stop request arrives before the start request.
         let (agents, _) = agents("stop-first");
         let (sink, events) = collector();
         agents.stop(1, 0);
@@ -1129,7 +1173,8 @@ mod tests {
         let late = agents.launch(1, 0, shell("echo started"), Output::Lines, None, Arc::clone(&sink));
         let other = agents.launch(2, 0, shell("echo started"), Output::Lines, None, sink);
 
-        // Assert: 止めた番号は起動せず、ほかの番号は起動する。止めた番号も、使った番号に数える。
+        // Assert: the stopped number is not started and the other numbers are. The stopped number
+        // also counts as used.
         assert!(late.is_err());
         assert!(other.is_ok());
         assert_eq!(counted, 1);
@@ -1167,7 +1212,8 @@ mod tests {
 
     #[test]
     fn a_json_process_reports_its_exit_while_a_grandchild_keeps_stderr_open() {
-        // Arrange: 標準エラーを持ったままの孫プロセスを残して、失敗で終わる。標準出力は孫に渡さない。
+        // Arrange: exit with a failure, leaving a grandchild process that holds standard error.
+        // Standard output is not passed to the grandchild.
         let (agents, _) = agents("grandchild");
         let (sink, events) = collector();
         let command = shell("(sleep 5 >/dev/null) & exit 3");
@@ -1177,7 +1223,7 @@ mod tests {
         agents.launch(1, 0, command, Output::Lines, None, sink).expect("launched");
         let seen = wait_for(&events, exited);
 
-        // Assert: 孫が終わるのを待たずに、終了が届く。
+        // Assert: the exit arrives without waiting for the grandchild to end.
         assert_eq!(seen, [Event::Exit { id: 1, code: Some(3) }]);
         assert!(started.elapsed() < Duration::from_secs(4));
         agents.stop_all_and_wait();
@@ -1192,7 +1238,7 @@ mod tests {
             .launch(1, 0, shell("sleep 30"), Output::Lines, None, Arc::clone(&sink))
             .expect("launched");
 
-        // Act: 画面の読み込み直し。前の画面が送った起動の指示が、後から届く。
+        // Act: the screen reloads. A start request sent by the previous screen arrives afterwards.
         let reset = agents.reset();
         let late = agents.launch(2, 0, shell("sleep 30"), Output::Lines, None, sink);
 
@@ -1205,7 +1251,7 @@ mod tests {
 
     #[test]
     fn a_stop_sent_before_a_reset_does_not_reach_a_process_started_after_it() {
-        // Arrange: 画面の読み込み直しの後に起動したプロセス。
+        // Arrange: a process started after the screen reloaded.
         let (agents, _) = agents("stale-stop");
         let (sink, _) = collector();
         let generation = agents.reset().generation;
@@ -1213,7 +1259,7 @@ mod tests {
             .launch(1, generation, shell("cat"), Output::Lines, None, sink)
             .expect("launched");
 
-        // Act: 読み込み直す前の画面が送った止める指示が、遅れて届く。
+        // Act: a stop request sent by the screen before it reloaded arrives late.
         agents.stop(1, generation - 1);
         let after_stale_stop = agents.write(1, "{}");
         agents.stop(1, generation);
@@ -1232,7 +1278,7 @@ mod tests {
         agents
             .launch(1, 0, shell("trap '' TERM; sleep 30"), Output::Lines, None, sink)
             .expect("launched");
-        // trap が効くまで待つ。
+        // Wait until the trap takes effect.
         thread::sleep(Duration::from_millis(300));
 
         let started = Instant::now();
@@ -1241,7 +1287,8 @@ mod tests {
         assert!(started.elapsed() < EXIT_TIMEOUT * 2 + Duration::from_secs(1));
     }
 
-    /// 利用者のログインシェル越しでも、設定ファイルの出力が混ざらないことを、実際のシェルで確かめる。
+    /// Checks with a real shell that output from config files does not mix in, even through the
+    /// user's login shell.
     #[test]
     #[ignore = "reads the login shell's startup files"]
     fn the_real_login_shell_adds_nothing_to_the_output() {
@@ -1258,7 +1305,7 @@ mod tests {
         );
     }
 
-    /// 実際の fm で、2 通目が 1 通目の続きになることを確かめる。
+    /// Checks with the real fm that the second message continues the first.
     #[test]
     #[ignore = "runs Apple's on-device model through the fm command"]
     fn fm_continues_the_conversation_from_its_transcript() {
