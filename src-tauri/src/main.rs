@@ -34,6 +34,7 @@ mod revolver;
 mod settings;
 mod store;
 mod text_tools;
+mod update;
 
 use config::{Config, UserCommand};
 use pasteboard::Content;
@@ -1803,6 +1804,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     #[cfg(target_os = "macos")]
     let cli_install = MenuItem::with_id(app, "cli_install", "Install Command Line Tool…", true, None::<&str>)?;
     let licenses = MenuItem::with_id(app, "licenses", "Third-Party Licenses…", true, None::<&str>)?;
+    let check_for_updates = update::menu_item(app)?;
     let quit = MenuItem::with_id(app, "quit", "Quit Stashling", true, None::<&str>)?;
     let sep = || PredefinedMenuItem::separator(app);
     let menu = Menu::with_items(
@@ -1810,6 +1812,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         &[
             &about,
             &licenses,
+            &check_for_updates,
             &sep()?,
             &show,
             &sep()?,
@@ -1878,6 +1881,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
                 });
             }
             "licenses" => open_licenses(app.clone()),
+            update::MENU_ID => update::check(app),
             "quit" => app.exit(0),
             _ => {}
         })
@@ -1931,6 +1935,7 @@ fn main() -> std::process::ExitCode {
                 .build(),
         )
         .plugin(tauri_plugin_dialog::init())
+        .plugin(tauri_plugin_updater::Builder::new().build())
         .invoke_handler(tauri::generate_handler![
             licenses::third_party_notices,
             list_items,

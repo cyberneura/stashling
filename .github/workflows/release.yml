@@ -241,6 +241,12 @@ jobs:
   # A universal (Apple Silicon + Intel) dmg, Developer ID signed and notarized (the .app and the dmg).
   # Local builds sign with the identity scripts/local-deploy.sh passes; here APPLE_SIGNING_IDENTITY
   # comes from the secrets.
+  #
+  # Both platforms also make the signed update files for Check for Updates (Stashling.app.tar.gz on
+  # macOS, the installer's .sig on Windows; the updater runs the same installer).
+  # src-tauri/tauri.release.conf.json turns on createUpdaterArtifacts. It stays out of
+  # tauri.conf.json because the bundler then requires TAURI_SIGNING_PRIVATE_KEY, and local builds
+  # would fail. macOS names `app` too: `--bundles dmg` alone makes no .app.tar.gz.
   build:
     # needs only works within one run, so the tests are not split into another workflow.
     needs: [plan, test, draft]
@@ -253,8 +259,10 @@ jobs:
         include:
           - platform: macos-latest
             rust-targets: aarch64-apple-darwin,x86_64-apple-darwin
+            args: --target universal-apple-darwin --bundles app,dmg --config src-tauri/tauri.release.conf.json
           - platform: windows-latest
             rust-targets: ''
+            args: --bundles nsis --config src-tauri/tauri.release.conf.json
     runs-on: ${{ matrix.platform }}
     timeout-minutes: 60
     permissions:
@@ -298,6 +306,26 @@ jobs:
 
       - name: Install dependencies
         run: pnpm install --frozen-lockfile
+
+      # The updater signing key (made with `pnpm tauri signer generate`; not the Apple certificate).
+      # Without it the build fails anyway, but this stops earlier with a message that names the cause.
+      # Losing the private key means no more updates can reach the installed apps (the public key is
+      # built into the app).
+      - name: Check updater signing secrets
+        env:
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+        run: |
+          missing=()
+          for name in TAURI_SIGNING_PRIVATE_KEY TAURI_SIGNING_PRIVATE_KEY_PASSWORD; do
+            if [ -z "${!name}" ]; then
+              missing+=("$name")
+            fi
+          done
+          if [ ${#missing[@]} -gt 0 ]; then
+            echo "::error::Missing repository secrets: ${missing[*]}. Check for Updates needs every release signed with the updater key."
+            exit 1
+          fi
 
       # With a secret missing, the tauri CLI gets an empty string and still builds (ad-hoc signed or
       # not notarized), and publish would release that. Fail here instead.
@@ -354,6 +382,8 @@ jobs:
 
       # With APPLE_* the tauri CLI signs, notarizes and staples the .app, and signs the dmg. It does
       # not notarize the dmg; the next step does.
+      # The update file's name has no version and rust-cache restores target/, so an earlier
+      # version's file is removed first: a build that did not make one must not upload the old one.
       - name: Build (sign and notarize the app)
         if: matrix.platform == 'macos-latest'
         env:
@@ -361,7 +391,14 @@ jobs:
           APPLE_ID: ${{ secrets.APPLE_ID }}
           APPLE_PASSWORD: ${{ secrets.APPLE_PASSWORD }}
           APPLE_TEAM_ID: ${{ secrets.APPLE_TEAM_ID }}
-        run: pnpm exec tauri build --target universal-apple-darwin --bundles dmg
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          ARGS: ${{ matrix.args }}
+        run: |
+          rm -f src-tauri/target/universal-apple-darwin/release/bundle/macos/Stashling.app.tar.gz \
+            src-tauri/target/universal-apple-darwin/release/bundle/macos/Stashling.app.tar.gz.sig
+          # shellcheck disable=SC2086 # ARGS is a list of arguments
+          pnpm exec tauri build $ARGS
 
       # Without this, Gatekeeper rejects the downloaded dmg (spctl --type open says
       # "Unnotarized Developer ID"), even though the .app inside is notarized.
@@ -410,45 +447,73 @@ jobs:
         id: nsis
         env:
           VERSION: ${{ needs.plan.outputs.version }}
+          TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+          TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
+          ARGS: ${{ matrix.args }}
         run: |
-          pnpm exec tauri build --bundles nsis
           installer="src-tauri/target/release/bundle/nsis/Stashling_${VERSION}_x64-setup.exe"
-          if [ ! -f "$installer" ]; then
-            echo "::error::the build did not produce ${installer}"
-            exit 1
-          fi
+          rm -f "$installer" "$installer.sig"
+          # shellcheck disable=SC2086 # ARGS is a list of arguments
+          pnpm exec tauri build $ARGS
+          for file in "$installer" "$installer.sig"; do
+            if [ ! -f "$file" ]; then
+              echo "::error::the build did not produce ${file}"
+              exit 1
+            fi
+          done
           echo "installer=$installer" >> "$GITHUB_OUTPUT"
 
       # Uploaded by release id, after making sure it is still this run's draft: "Re-run failed jobs"
       # reuses the saved id, and a later run may have taken the draft over (moving its target to that
       # run's commit) or published it since.
-      - name: Upload the dmg or the installer to the draft release
+      # The macOS update file is uploaded with the version in its name, its .sig under the same
+      # name + .sig (the publish job pairs them by name).
+      - name: Upload to the draft release
         env:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           RELEASE_ID: ${{ needs.draft.outputs.release_id }}
-          DMG: ${{ steps.dmg.outputs.dmg || steps.nsis.outputs.installer }}
-          CONTENT_TYPE: ${{ matrix.platform == 'macos-latest' && 'application/x-apple-diskimage' || 'application/vnd.microsoft.portable-executable' }}
+          PLATFORM: ${{ matrix.platform }}
+          DMG: ${{ steps.dmg.outputs.dmg }}
+          INSTALLER: ${{ steps.nsis.outputs.installer }}
+          VERSION: ${{ needs.plan.outputs.version }}
         run: |
           state=$(gh api "repos/${GH_REPO}/releases/${RELEASE_ID}" --jq '"\(.draft) \(.target_commitish)"')
           if [ "$state" != "true ${GITHUB_SHA}" ]; then
             echo "::error::release ${RELEASE_ID} is no longer this run's draft (draft, target: ${state}); not uploading to it."
             exit 1
           fi
-          NAME=$(basename "$DMG")
-          export NAME
-          # A re-run finds the asset the earlier run uploaded; the same name cannot be uploaded twice.
-          # Assigned first so a failing listing fails the step instead of skipping the deletion.
-          previous=$(gh api --paginate "repos/${GH_REPO}/releases/${RELEASE_ID}/assets?per_page=100" \
-            --jq '.[] | select(.name == env.NAME) | .id')
-          for id in $previous; do
-            gh api -X DELETE "repos/${GH_REPO}/releases/assets/${id}"
-            echo "Deleted the previous asset ${id} (${NAME})."
-          done
-          gh api -X POST "https://uploads.github.com/repos/${GH_REPO}/releases/${RELEASE_ID}/assets?name=${NAME}" \
-            -H "Content-Type: ${CONTENT_TYPE}" --input "$DMG" --jq '.browser_download_url'
+          upload() {
+            local file="$1" type="$3" previous id
+            NAME="$2"
+            export NAME
+            if [ ! -f "$file" ]; then
+              echo "::error::${file} was not built"
+              exit 1
+            fi
+            # A re-run finds the asset the earlier run uploaded; the same name cannot be uploaded twice.
+            # Assigned first so a failing listing fails the step instead of skipping the deletion.
+            previous=$(gh api --paginate "repos/${GH_REPO}/releases/${RELEASE_ID}/assets?per_page=100" \
+              --jq '.[] | select(.name == env.NAME) | .id')
+            for id in $previous; do
+              gh api -X DELETE "repos/${GH_REPO}/releases/assets/${id}"
+              echo "Deleted the previous asset ${id} (${NAME})."
+            done
+            gh api -X POST "https://uploads.github.com/repos/${GH_REPO}/releases/${RELEASE_ID}/assets?name=${NAME}" \
+              -H "Content-Type: ${type}" --input "$file" --jq '.browser_download_url'
+          }
+          if [ "$PLATFORM" = "macos-latest" ]; then
+            update=src-tauri/target/universal-apple-darwin/release/bundle/macos/Stashling.app.tar.gz
+            upload "$DMG" "$(basename "$DMG")" application/x-apple-diskimage
+            upload "$update" "Stashling_${VERSION}_universal.app.tar.gz" application/gzip
+            upload "$update.sig" "Stashling_${VERSION}_universal.app.tar.gz.sig" text/plain
+          else
+            upload "$INSTALLER" "$(basename "$INSTALLER")" application/vnd.microsoft.portable-executable
+            upload "$INSTALLER.sig" "$(basename "$INSTALLER").sig" text/plain
+          fi
 
-  # Publish the draft only after the builds uploaded the dmg and the installer; a failed run leaves it a draft.
+  # Publish the draft only after the builds uploaded the dmg, the installer and the update files; a
+  # failed run leaves it a draft.
   publish:
     needs: [plan, draft, build]
     if: needs.plan.outputs.release == 'true'
@@ -483,16 +548,50 @@ jobs:
             exit 1
           fi
           # Another run for the same commit may have deleted the dmg and failed before uploading its own,
-          # and a re-run of this run reuses its earlier successful build. Never publish without the dmg
-          # and the Windows installer.
-          assets=$(gh api --paginate "repos/${GH_REPO}/releases/${RELEASE_ID}/assets?per_page=100" \
-            --jq '.[] | select(.state == "uploaded") | .name')
-          for NAME in "Stashling_${VERSION}_universal.dmg" "Stashling_${VERSION}_x64-setup.exe"; do
-            if [ "$(printf '%s\n' "$assets" | grep -cxF "$NAME")" != "1" ]; then
-              echo "::error::release ${RELEASE_ID} does not hold ${NAME}; not publishing it."
+          # and a re-run of this run reuses its earlier successful build. Never publish without the dmg,
+          # the Windows installer and the update files with their signatures.
+          gh api --paginate "repos/${GH_REPO}/releases/${RELEASE_ID}/assets?per_page=100" \
+            --jq '.[] | select(.state == "uploaded") | {id, name}' | jq -s . > "$RUNNER_TEMP/assets.json"
+          mac_update="Stashling_${VERSION}_universal.app.tar.gz"
+          win_update="Stashling_${VERSION}_x64-setup.exe"
+          for NAME in "Stashling_${VERSION}_universal.dmg" "$win_update" "$win_update.sig" \
+            "$mac_update" "$mac_update.sig"; do
+            if [ "$(jq --arg n "$NAME" '[.[] | select(.name == $n)] | length' "$RUNNER_TEMP/assets.json")" != "1" ]; then
+              echo "::error::release ${RELEASE_ID} does not hold exactly one ${NAME}; not publishing it."
               exit 1
             fi
           done
+
+          # Check for Updates reads releases/latest/download/latest.json. Put on the draft before
+          # publishing, the new version becomes visible the moment it is published.
+          # make-latest-json.sh reads <name>.sig next to each file and verifies it with the pubkey in
+          # tauri.conf.json (a private key that does not match it is only a warning in the build).
+          mkdir -p "$RUNNER_TEMP/updater"
+          for NAME in "$mac_update" "$mac_update.sig" "$win_update" "$win_update.sig"; do
+            id=$(jq -r --arg n "$NAME" '.[] | select(.name == $n) | .id' "$RUNNER_TEMP/assets.json")
+            gh api -H "Accept: application/octet-stream" "repos/${GH_REPO}/releases/assets/${id}" \
+              > "$RUNNER_TEMP/updater/${NAME}"
+          done
+          bash scripts/make-latest-json.sh "$VERSION" \
+            "https://github.com/${GH_REPO}/releases/download/v${VERSION}" \
+            src-tauri/tauri.conf.json "$RUNNER_TEMP/updater/$mac_update" "$RUNNER_TEMP/updater/$win_update" \
+            > "$RUNNER_TEMP/latest.json"
+          cat "$RUNNER_TEMP/latest.json"
+
+          state=$(gh api "repos/${GH_REPO}/releases/${RELEASE_ID}" --jq '"\(.draft) \(.target_commitish)"')
+          if [ "$state" != "true ${GITHUB_SHA}" ]; then
+            echo "::error::release ${RELEASE_ID} is no longer this run's draft (draft, target: ${state}); not attaching latest.json."
+            exit 1
+          fi
+          # On a re-run, replace the latest.json the earlier attempt attached.
+          previous=$(gh api --paginate "repos/${GH_REPO}/releases/${RELEASE_ID}/assets?per_page=100" \
+            --jq '.[] | select(.name == "latest.json") | .id')
+          for id in $previous; do
+            gh api -X DELETE "repos/${GH_REPO}/releases/assets/${id}"
+          done
+          gh api -X POST "https://uploads.github.com/repos/${GH_REPO}/releases/${RELEASE_ID}/assets?name=latest.json" \
+            -H "Content-Type: application/json" --input "$RUNNER_TEMP/latest.json" --jq '.browser_download_url'
+
           # tag_name is sent again for the same reason as in the draft job.
           gh api -X PATCH "repos/${GH_REPO}/releases/${RELEASE_ID}" \
             -F draft=false -f make_latest=true \

@@ -19,6 +19,7 @@ it works on macOS and Windows.
 - [Ask Claude Code, Codex or fm about an item](#ask-claude-code-codex-or-fm-about-an-item)
 - [Copies from password managers are not kept](#copies-from-password-managers-are-not-kept)
 - [Copy the text in a part of the screen](#copy-the-text-in-a-part-of-the-screen)
+- [Update from the menu](#update-from-the-menu)
 
 ## Paste from the history into the app you were using
 
@@ -146,3 +147,9 @@ The history is kept only on your computer.
 Press ⇧⌘2 and select an area of the screen. The text in it (Japanese and English) is copied and added to the history,
 and the screenshot is deleted right away. It is off by default (turn it on in Settings) and needs Screen Recording
 permission. macOS only.
+
+## Update from the menu
+
+Choose **Check for Updates…** in the menu bar icon's menu (the notification area icon's menu on Windows). If there is
+a new version, Stashling asks first, then downloads it (the menu item shows the progress), installs it and restarts.
+It never checks on its own.
