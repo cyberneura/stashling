@@ -23,6 +23,7 @@ Website: https://www.cyberneura.com/app/stashling
 - **Chat about an item** with Claude Code, Codex or fm, using the CLI already on your Mac.
 - **Private copies stay out.** Copies that password managers mark as private are not recorded, and the history stays
   on your computer.
+- **Updates from the menu.** **Check for Updates…** in the menu bar icon's menu installs a new version and restarts.
 
 ## Install
 
@@ -35,6 +36,10 @@ Or download `Stashling_<version>_universal.dmg` (Apple Silicon + Intel) from the
 certificate and notarized by Apple. Requires macOS 13 or later.
 
 For Windows, download `Stashling_<version>_x64-setup.exe` from the same page.
+
+To update, choose **Check for Updates…** in the menu bar icon's menu (the notification area icon's menu on Windows).
+It asks before it downloads anything, then installs the new version and restarts Stashling. Stashling never checks
+on its own.
 
 ## Features
 
@@ -256,7 +261,9 @@ pnpm release minor    # 0.7.0 -> 0.8.0
 The script needs a clean `main` in sync with `origin/main`. It bumps the version, pushes the commit, follows the
 run that push started, and checks that the Release was published. The workflow tests on macOS and Windows,
 builds a universal dmg (the app and the dmg are Developer ID signed, notarized and stapled) and a Windows NSIS
-installer (not code-signed) into a draft Release, and publishes it only when both are there; a missing signing secret fails the build up front. The cask in
+installer (not code-signed) into a draft Release, and publishes it only when both are there; a missing signing secret fails the build up front.
+Both builds also make the signed update files, and the publish step writes `latest.json` (what Check for Updates
+reads) after verifying every signature against the public key in `tauri.conf.json`. The cask in
 [cyberneura/homebrew-tap](https://github.com/cyberneura/homebrew-tap) follows the latest Release on its own (the
 tap checks every hour).
 

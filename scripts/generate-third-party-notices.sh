@@ -8,8 +8,10 @@
 #   bootstrap-icons' CSS and fonts; tailwindcss' preflight CSS) and the chat engine submodule.
 #   The script builds once with a sourcemap and fails if the bundle holds a package not listed here.
 #   vite.config.ts turns off the modulepreload polyfill, so vite itself puts no code in the bundle.
-# - Rust: cargo-about (version pinned by CARGO_ABOUT_VERSION), configured by src-tauri/about.toml
-#   and formatted by src-tauri/about.hbs.
+# - Rust: cargo-about (version pinned by CARGO_ABOUT_VERSION), configured by src-tauri/about.toml.
+#   cargo-about resolves all targets together, so it can list a crate no single target ships (a
+#   Windows-only crate's Unix-only dependency, such as tauri-plugin-updater -> zip -> nix). Its
+#   JSON output is filtered to the crates a per-target walk of the normal dependencies reaches.
 # - Native: C sources a crate compiles into the app (SQLite from libsqlite3-sys's `bundled`). The
 #   crate's own license is in the Rust section, but the library it bundles has its own terms. The
 #   script fails when another *-sys crate starts bundling a library, so it gets checked and listed.
@@ -55,8 +57,9 @@ fi
 # In the same directory, so the final mv is a rename: a copy that stops halfway leaves a broken file.
 TMP=$(mktemp "${OUT}.XXXXXX")
 METADATA=$(mktemp "${OUT}.meta.XXXXXX")
+ABOUT=$(mktemp "${OUT}.about.XXXXXX")
 BUNDLE=$(mktemp -d "${TMPDIR:-/tmp}/stashling-notices.XXXXXX")
-trap 'rm -rf "$TMP" "$METADATA" "$BUNDLE"' EXIT
+trap 'rm -rf "$TMP" "$METADATA" "$ABOUT" "$BUNDLE"' EXIT
 
 # The packages the shipped bundle really contains, from a throwaway build with a sourcemap.
 pnpm exec vite build --sourcemap --outDir "$BUNDLE" --emptyOutDir --logLevel error
@@ -67,6 +70,9 @@ pnpm exec vite build --sourcemap --outDir "$BUNDLE" --emptyOutDir --logLevel err
   cargo metadata --manifest-path src-tauri/Cargo.toml --locked --format-version 1 --filter-platform x86_64-apple-darwin
   cargo metadata --manifest-path src-tauri/Cargo.toml --locked --format-version 1 --filter-platform x86_64-pc-windows-msvc
 } > "$METADATA"
+
+# --fail: a crate whose license cannot be identified fails the run instead of being left out.
+cargo about generate --manifest-path src-tauri/Cargo.toml --locked --fail --format json > "$ABOUT"
 
 {
   cat <<'HEADER'
@@ -161,8 +167,43 @@ NODE
 
 HEADER
 
-  # --fail: a crate whose license cannot be identified fails the run instead of being left out.
-  cargo about generate --manifest-path src-tauri/Cargo.toml --locked --fail src-tauri/about.hbs
+  METADATA="$METADATA" ABOUT="$ABOUT" node - <<'NODE'
+const fs = require("fs");
+
+const shipped = new Set();
+for (const line of fs.readFileSync(process.env.METADATA, "utf8").split("\n").filter(Boolean)) {
+  const metadata = JSON.parse(line);
+  const packages = new Map(metadata.packages.map((p) => [p.id, p]));
+  const nodes = new Map(metadata.resolve.nodes.map((n) => [n.id, n]));
+  const stack = [...metadata.workspace_members];
+  const seen = new Set();
+  while (stack.length) {
+    const id = stack.pop();
+    if (seen.has(id)) continue;
+    seen.add(id);
+    const pkg = packages.get(id);
+    shipped.add(`${pkg.name} ${pkg.version}`);
+    for (const dep of nodes.get(id).deps) {
+      if (dep.dep_kinds.some((kind) => kind.kind === null)) stack.push(dep.pkg);
+    }
+  }
+}
+
+let out = "";
+for (const license of JSON.parse(fs.readFileSync(process.env.ABOUT, "utf8")).licenses) {
+  const users = license.used_by
+    .map(({ crate }) => crate)
+    .filter((crate) => shipped.has(`${crate.name} ${crate.version}`));
+  if (users.length === 0) continue;
+  out += "=".repeat(80) + "\n";
+  out += `License: ${license.name}\n\nUsed by:\n`;
+  for (const crate of users) {
+    out += `  ${crate.name} ${crate.version}${crate.repository ? ` (${crate.repository})` : ""}\n`;
+  }
+  out += `\n${license.text}\n\n`;
+}
+process.stdout.write(out + "\n");
+NODE
 
   cat <<'HEADER'
 ################################################################################

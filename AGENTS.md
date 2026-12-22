@@ -42,6 +42,7 @@ src-tauri/src/
   settings.rs             Settings window form and writing back to config.yaml (line-based editing)
   about.rs                Version, build date/time (STASHLING_BUILT_AT from build.rs) and time zone abbreviation for the About pane
   licenses.rs             Embeds its own LICENSE and THIRD-PARTY-NOTICES.txt and shows them via the Third-Party Licenses… menu item and `--license`
+  update.rs               Check for Updates… in the menu bar icon's menu (tauri-plugin-updater, Rust only)
   chat_agent.rs           Starts the chat AI (Claude Code / Codex / fm) as a child process and relays stdin/stdout to the chat window
 src/lib/chat/             Chat screen (ChatView / ChatLog / ChatQuestion) and conversation state (chat.svelte.ts)
 src/lib/ToolsView.svelte Tools window (reused by switching between Revolver / Palette)
@@ -109,6 +110,48 @@ skills/stashling/         Agent skill (linked from ~/.claude/skills/stashling)
   from the history panel (`MAIN`, an NSPanel that cannot carry a sheet). The default menu's Quit is replaced by an
   item without the shortcut (`quit::replace_menu_item`). Keep it in step with flintkey's `quit.rs`.
 
+## Updates
+
+- Check for Updates… sits in the menu bar icon's menu (the notification area icon's on Windows) after About and
+  Third-Party Licenses. It is the only check: there is no automatic one. `update.rs` does it all in Rust, so the web
+  view has no updater permission and there is no npm package. It reads `plugins.updater.endpoints` in
+  `tauri.conf.json` (`releases/latest/download/latest.json`), asks "Install and Restart / Later", downloads with the
+  progress in the menu item's own label (disabled while it runs, plus an `AtomicBool` for clicks queued before that),
+  verifies against `plugins.updater.pubkey`, installs and calls `app.restart()` (Stashling opens nothing that the
+  launch arguments would lose; restart releases the single-instance lock before starting the new process). On Windows
+  the plugin tears the app down (tray icon, single-instance lock; `update.rs` moves that to the main thread, which
+  owns them), runs the NSIS installer, which starts the app again, and exits the process; if the installer cannot be
+  started, the error dialog quits the app, which cannot go on without them. The check times out after 30 s and the download after 15 min (the plugin has no timeout of its
+  own, and a stalled connection would leave the menu item disabled)
+- On macOS an update is refused when the executable is not inside `<name>.app/Contents/MacOS` (`pnpm tauri dev`):
+  the plugin would replace the executable's directory (`target/debug`) with the new bundle
+- `requireSignedVersion` is on: the plugin refuses a signature whose trusted comment has no `version:` or another
+  version than `latest.json` (no rollback with an older signed file)
+- On macOS the dialogs go where the ⌘Q question goes: a sheet on the focused normal window, otherwise (the menu bar
+  icon clicked from another app) a free-standing alert. Never on the history panel, and not on a window that already
+  has a sheet (it would wait unseen behind it). The parent is picked and the dialog begun in one main-thread closure,
+  so the window cannot close in between. On Windows they have no owner: rfd creates the dialog on a worker thread from
+  the owner's HWND, and an owner closed in between turns the dialog into a silent Cancel
+- Only release builds make the signed update files: `src-tauri/tauri.release.conf.json` (passed with `--config` in
+  CI) turns on `bundle.createUpdaterArtifacts`. It stays out of `tauri.conf.json` because the bundler then requires
+  `TAURI_SIGNING_PRIVATE_KEY`, and local builds (`pnpm local-deploy` too) would fail. On macOS the update file is
+  `Stashling.app.tar.gz`, made only when `app` is in `--bundles`
+- The updater key is the repository secrets `TAURI_SIGNING_PRIVATE_KEY` / `TAURI_SIGNING_PRIVATE_KEY_PASSWORD`, kept
+  in 1Password. Losing it means installed apps can no longer be updated. Do not replace `pubkey` and the key after a
+  release: installed apps verify with the old public key. A key that does not match `pubkey` is only a build warning;
+  the publish job's check is what stops such a release
+- The publish job downloads `Stashling_<version>_universal.app.tar.gz`, `Stashling_<version>_x64-setup.exe` and their
+  `.sig`s from the draft, and `scripts/make-latest-json.sh` verifies each signature against `plugins.updater.pubkey`
+  (key id, Ed25519 over the file, trusted comment, signed `version:`) before writing `latest.json`. It is attached to
+  the draft before publishing. `scripts/release-decide.sh` refuses a version older than the latest release, so the
+  latest release (which Check for Updates follows) never moves back
+- To try it locally, generate a throwaway key (`pnpm tauri signer generate --ci -p <pw> -w <file>`), build the new
+  version with `TAURI_SIGNING_PRIVATE_KEY=<file>`, `TAURI_SIGNING_PRIVATE_KEY_PASSWORD=<pw>`,
+  `--bundles app --config src-tauri/tauri.release.conf.json` and a `--config` file that sets that key's `pubkey`, and
+  the old one with a lower version, an `http://127.0.0.1:<port>/latest.json` endpoint and
+  `dangerousInsecureTransportProtocol: true`. Serve a hand-written `latest.json` (`darwin-aarch64` / `darwin-x86_64`
+  with the `.app.tar.gz` URL and the `.sig` contents) and the `.app.tar.gz`
+
 ## Windows
 
 - OS-dependent code is split into `foo.rs` / `foo_win.rs` and loaded under the same module name with `#[path]` in
@@ -141,14 +184,18 @@ skills/stashling/         Agent skill (linked from ~/.claude/skills/stashling)
 ## Release and license notices
 
 - If the version in `src-tauri/Cargo.toml` on main (keep it equal to package.json) has not been released, a push
-  makes GitHub Actions build the macOS dmg (signed and notarized) and the Windows NSIS installer (unsigned) and
-  publish a Release (`.github/workflows/release.yml`). Fix PRs also bump the version before merging
+  makes GitHub Actions build the macOS dmg (signed and notarized) and the Windows NSIS installer (unsigned), with the
+  signed update files and `latest.json` (see Updates), and publish a Release (`.github/workflows/release.yml`). Fix
+  PRs also bump the version before merging
 - After adding or upgrading dependencies, regenerate THIRD-PARTY-NOTICES.txt with `pnpm notices` and commit it (CI
   checks it with `--check`).
   The generator stops when a new package ends up in vite's JS bundle, so add it to `BUNDLED`.
   Packages that only add CSS or fonts (like bootstrap-icons) cannot be detected, so add them to `BUNDLED` by hand
 - The generator also stops when a new `*-sys` crate with a bundled C library appears. Check its license and add it to
   `NATIVE`
+- cargo-about resolves all targets together and can list a crate that no single target ships (`zip` is Windows-only
+  for the updater, its `nix` dependency Unix-only); the generator drops crates that the per-target `cargo metadata`
+  walk of normal dependencies does not reach
 - The macOS icon ships `Assets.car` (an asset catalog) in addition to `icon.icns`, referenced by `CFBundleIconName` in
   Info.plist. With ICNS alone, it shows up shrunk inside a light platter in the System Settings lists on macOS 27.
   Rebuild with `scripts/build-macos-icon.sh` (`src-tauri/icons/source/README.md`)

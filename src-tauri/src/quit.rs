@@ -214,7 +214,7 @@ fn attached_sheet(window: &WebviewWindow) -> Option<usize> {
         .map(|sheet| &*sheet as *const NSWindow as usize)
 }
 
-fn has_sheet(window: &WebviewWindow) -> bool {
+pub(crate) fn has_sheet(window: &WebviewWindow) -> bool {
     attached_sheet(window).is_some()
 }
 

@@ -39,6 +39,13 @@
       }
     }
   },
+  "plugins": {
+    "updater": {
+      "pubkey": "dW50cnVzdGVkIGNvbW1lbnQ6IG1pbmlzaWduIHB1YmxpYyBrZXk6IDE4QThDNzg2NzIwNTRENzIKUldSeVRRVnloc2VvR0ViTVdVUEp4YktJVXdZUVA0Z29yZkIwUlJoL2NTdDM3R1lKNjMrc0NLZDYK",
+      "endpoints": ["https://github.com/cyberneura/stashling/releases/latest/download/latest.json"],
+      "requireSignedVersion": true
+    }
+  },
   "bundle": {
     "active": true,
     "targets": "all",
