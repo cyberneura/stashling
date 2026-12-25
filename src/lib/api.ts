@@ -24,6 +24,8 @@ export type ToolsState = { mode: ToolsMode | ''; entries: string[]; labels: (str
 export type SettingsForm = {
   hotkey: string;
   maxItems: number;
+  /** 0: forever. */
+  keepDays: number;
   ocrCopyEnabled: boolean;
   ocrCopyHotkey: string;
   typeDelaySeconds: number;
@@ -35,6 +37,7 @@ export type SettingsForm = {
   aiTranslateTo: string;
   commands: UserCommand[];
 };
+export type ClearRange = 'minutes15' | 'hours24' | 'all';
 export type LoginStatus = { enabled: boolean; requiresApproval: boolean };
 export type SettingsPage = {
   form: SettingsForm;
@@ -79,6 +82,8 @@ export const api = {
   typeItem: (id: number) => invoke<void>('type_item', { id }),
   pasteItems: (ids: number[], paste: boolean) => invoke<PasteOutcome>('paste_items', { ids, paste }),
   deleteItems: (ids: number[]) => invoke<void>('delete_items', { ids }),
+  /** Asks in a native dialog; does not wait for the answer. */
+  clearHistory: (range: ClearRange) => invoke<void>('clear_history', { range }),
   openTools: (mode: ToolsMode, ids: number[]) => invoke<number>('open_tools', { mode, ids }),
   toolsState: () => invoke<ToolsState>('tools_state'),
   toolsPick: (index: number, generation: number) => invoke<void>('tools_pick', { index, generation }),

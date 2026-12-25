@@ -69,7 +69,7 @@ fn pick_parent(_: &AppHandle) -> Option<WebviewWindow> {
 /// may only be read there, and the dialog keeps the parent's raw handle, so the window must not get
 /// a chance to close (or to begin another sheet) in between. On the main thread the dialog plugin
 /// and rfd begin the dialog before `show` returns
-fn present(
+pub fn present(
     app: &AppHandle,
     text: String,
     title: &str,
@@ -93,7 +93,7 @@ fn present(
     });
 }
 
-fn inform(app: &AppHandle, text: String, title: &str, kind: MessageDialogKind) {
+pub fn inform(app: &AppHandle, text: String, title: &str, kind: MessageDialogKind) {
     present(app, text, title, kind, MessageDialogButtons::Ok, |_| {});
 }
 

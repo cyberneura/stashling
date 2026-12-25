@@ -40,12 +40,13 @@ use config::{Config, UserCommand};
 use pasteboard::Content;
 use revolver::Revolver;
 use serde::Serialize;
-use std::path::PathBuf;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 use store::{Item, NewContent, Store};
-use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem};
+use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::TrayIconBuilder;
 use tauri::{
     AppHandle, Emitter, Manager, State, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
@@ -194,12 +195,38 @@ fn remove_unused_images(store: &Store, paths: Vec<String>) {
     }
 }
 
+/// Deletes the files in the images folder that no item uses, including any left by an
+/// earlier deletion that failed. Compared by name, as the folder may have moved since the
+/// path was stored. Call with the store locked: `record` writes the file before the row.
+fn remove_orphan_images(store: &Store, images_dir: &Path) {
+    let (Ok(used), Ok(files)) = (store.image_paths(), std::fs::read_dir(images_dir)) else {
+        return;
+    };
+    let used: HashSet<_> = used
+        .iter()
+        .filter_map(|p| Path::new(p).file_name().map(ToOwned::to_owned))
+        .collect();
+    for file in files.flatten() {
+        if !used.contains(&file.file_name()) {
+            if let Err(e) = std::fs::remove_file(file.path()) {
+                eprintln!("stashling: cannot delete an image: {e}");
+            }
+        }
+    }
+}
+
 fn start_watcher(app: AppHandle) {
     std::thread::spawn(move || {
         let mut last = pasteboard::change_count();
+        let mut expired_at = store::now_ms();
         loop {
             std::thread::sleep(Duration::from_millis(350));
             let state = app.state::<AppState>();
+            // By the clock: a one-hour sleep would stand still while the computer sleeps.
+            if (store::now_ms() - expired_at).abs() >= EXPIRY_INTERVAL_MS {
+                expired_at = store::now_ms();
+                expire_items(&app);
+            }
             let pending = inbox::pending(&state.data_dir);
             if !pending.is_empty() {
                 // Requests are handled on the main thread like clicks in the UI:
@@ -237,6 +264,110 @@ fn start_watcher(app: AppHandle) {
             }
         }
     });
+}
+
+const EXPIRY_INTERVAL_MS: i64 = 60 * 60 * 1000;
+const DAY_MS: i64 = 24 * 60 * 60 * 1000;
+
+/// Deletes the items older than `keep_days`, if it is set.
+fn expire_items(app: &AppHandle) {
+    let state = app.state::<AppState>();
+    let removed = {
+        let store = state.store.lock().unwrap();
+        // Held until the items are gone, so none is deleted by a limit that was just lifted.
+        let cfg = state.config.lock().unwrap();
+        let days = cfg.keep_days;
+        if days <= 0 {
+            return;
+        }
+        store
+            .expire(store::now_ms().saturating_sub(days.saturating_mul(DAY_MS)))
+            .map(|(count, images)| {
+                remove_unused_images(&store, images);
+                count
+            })
+    };
+    match removed {
+        Ok(0) => {}
+        Ok(_) => {
+            let _ = app.emit(EVENT_HISTORY_CHANGED, ());
+        }
+        Err(e) => eprintln!("stashling: cannot delete expired items: {e}"),
+    }
+}
+
+#[derive(serde::Deserialize, Clone, Copy)]
+#[serde(rename_all = "snake_case")]
+enum ClearRange {
+    Minutes15,
+    Hours24,
+    All,
+}
+
+/// Asks, then deletes the history items of `range` except pinned ones. Only items counted
+/// in the question are deleted, not what is copied (again) while it is open.
+#[tauri::command]
+fn clear_history(app: AppHandle, state: State<'_, AppState>, range: ClearRange) -> CmdResult<()> {
+    use tauri_plugin_dialog::{MessageDialogButtons, MessageDialogKind};
+    const TITLE: &str = "Clear History";
+    let (since, scope) = match range {
+        ClearRange::Minutes15 => (Some(15 * 60 * 1000), " copied in the last 15 minutes"),
+        ClearRange::Hours24 => (Some(DAY_MS), " copied in the last 24 hours"),
+        ClearRange::All => (None, ""),
+    };
+    let items = state
+        .store
+        .lock()
+        .unwrap()
+        .clearable(since.map(|ms| store::now_ms() - ms))
+        .map_err(err)?;
+    if items.is_empty() {
+        let text = format!("There are no items{scope} to delete. Pinned items are kept.");
+        update::inform(&app, text, TITLE, MessageDialogKind::Info);
+        return Ok(());
+    }
+    let count = match (items.len(), range) {
+        (1, _) => "1 item".to_string(),
+        (n, ClearRange::All) => format!("all {n} items"),
+        (n, _) => format!("{n} items"),
+    };
+    let handle = app.clone();
+    update::present(
+        &app,
+        format!(
+            "Delete {count}{scope}?\n\nThis cannot be undone. Only the history is cleared: pinned items, the copy buffer and the settings are kept."
+        ),
+        TITLE,
+        MessageDialogKind::Warning,
+        MessageDialogButtons::OkCancelCustom("Delete".into(), "Cancel".into()),
+        move |confirmed| {
+            if !confirmed {
+                return;
+            }
+            // Rewriting the database can take a moment; keep it off the main thread.
+            std::thread::spawn(move || {
+                let state = handle.state::<AppState>();
+                let cleared = {
+                    let store = state.store.lock().unwrap();
+                    store
+                        .clear(&items)
+                        .map(|()| remove_orphan_images(&store, &state.images_dir))
+                };
+                let _ = handle.emit(EVENT_HISTORY_CHANGED, ());
+                if let Err(e) = cleared {
+                    let text = format!("Could not clear the history: {e}");
+                    update::inform(&handle, text, TITLE, MessageDialogKind::Error);
+                }
+            });
+        },
+    );
+    Ok(())
+}
+
+fn clear_history_from_menu(app: &AppHandle, range: ClearRange) {
+    if let Err(e) = clear_history(app.clone(), app.state(), range) {
+        notify_error(app, format!("Could not clear the history: {e}"));
+    }
 }
 
 /// Acts on a request from the `stashling` CLI.
@@ -1829,6 +1960,16 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
     let buffer_open = MenuItem::with_id(app, "buffer_open", "Open Copy Buffer…", true, None::<&str>)?;
     let revolver_stop = MenuItem::with_id(app, "revolver_stop", "Stop Revolver", false, None::<&str>)?;
     let typing_stop = MenuItem::with_id(app, "typing_stop", "Stop Typing", false, None::<&str>)?;
+    let clear = Submenu::with_items(
+        app,
+        "Clear History",
+        true,
+        &[
+            &MenuItem::with_id(app, "clear_15m", "Last 15 Minutes…", true, None::<&str>)?,
+            &MenuItem::with_id(app, "clear_24h", "Last 24 Hours…", true, None::<&str>)?,
+            &MenuItem::with_id(app, "clear_all", "All…", true, None::<&str>)?,
+        ],
+    )?;
     let about = MenuItem::with_id(app, "about", "About Stashling", true, None::<&str>)?;
     let settings = MenuItem::with_id(app, "settings", "Settings…", true, Some("CmdOrCtrl+,"))?;
     // The link in /usr/local/bin is a macOS convention; on Windows the installed exe is the command.
@@ -1846,6 +1987,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             &check_for_updates,
             &sep()?,
             &show,
+            &clear,
             &sep()?,
             &buffer,
             &buffer_open,
@@ -1885,6 +2027,9 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show_panel(app),
+            "clear_15m" => clear_history_from_menu(app, ClearRange::Minutes15),
+            "clear_24h" => clear_history_from_menu(app, ClearRange::Hours24),
+            "clear_all" => clear_history_from_menu(app, ClearRange::All),
             "about" => open_settings_pane(app, "about"),
             "settings" => open_settings_pane(app, "general"),
             "buffer_toggle" => {
@@ -1989,6 +2134,7 @@ fn main() -> std::process::ExitCode {
             paste_items,
             type_item,
             delete_items,
+            clear_history,
             open_tools,
             tools_state,
             tools_pick,
@@ -2076,6 +2222,7 @@ fn main() -> std::process::ExitCode {
                 app.state::<AppState>().panel.store(converted, Ordering::SeqCst);
                 quit::watch_command_q(app.handle());
             }
+            expire_items(app.handle());
             build_tray(app.handle())?;
             if let Some(e) = cfg_error {
                 notify_error(app.handle(), e);
