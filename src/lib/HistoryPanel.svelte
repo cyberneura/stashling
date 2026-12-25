@@ -650,7 +650,7 @@
   }
 </script>
 
-<svelte:window onkeydown={onKeydown} onmousemove={(e) => (pointer = pointerAt(e))} />
+<svelte:window onkeydown={onKeydown} onpointermove={(e) => (pointer = pointerAt(e))} />
 
 <div class="relative flex h-screen flex-col overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900/97 shadow-2xl">
   <!-- header -->
@@ -726,7 +726,7 @@
           class="row group relative flex min-h-[56px] cursor-pointer items-stretch gap-1 border-b border-zinc-800/70 py-1.5 pr-2 {selected === index ? 'bg-sky-700/60' : 'hover:bg-zinc-800'}"
           class:opacity-40={drag?.id === item.id}
           onclick={() => paste(item)}
-          onmouseenter={(e) => onRowEnter(e, index)}
+          onpointerenter={(e) => onRowEnter(e, index)}
           role="button"
           tabindex="-1"
           onkeydown={() => {}}
