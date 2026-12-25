@@ -205,7 +205,7 @@
           const target = wanted;
           wanted = null;
           if (!editing) {
-            selected = Math.max(0, page.findIndex((i) => (target === 'newest' ? !i.pinned : i.id === target)));
+            selected = Math.max(0, target === 'newest' ? newestIndex(page) : page.findIndex((i) => i.id === target));
             scrollSelectedIntoView();
           }
         }
@@ -278,10 +278,16 @@
   /**
    * What to select once the list has been read again, by whichever reload gets there. An
    * item goes by id: new ones are below the pinned items, or among them when the same text
-   * is already pinned. `newest` is the latest copy rather than a pinned item, so ↵ right
-   * after opening still pastes it.
+   * is already pinned. `newest` is the latest copy rather than the first pinned item, so ↵
+   * right after opening still pastes it.
    */
   let wanted: number | 'newest' | null = null;
+
+  /** The first unpinned row, or the pinned one whose content was copied (again) after all others. */
+  function newestIndex(rows: Item[]): number {
+    const latest = rows.reduce((at, row, i) => (row.copiedAt > rows[at].copiedAt ? i : at), 0);
+    return rows[latest]?.pinned ? latest : rows.findIndex((i) => !i.pinned);
+  }
 
   /** Selects the item unless that would pull the editor away from its own. */
   function reveal(id: number) {

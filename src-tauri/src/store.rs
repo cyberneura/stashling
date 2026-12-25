@@ -16,6 +16,8 @@ pub struct Item {
     pub source_app: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// When the content was last copied or added. Unlike `updated_at`, editing does not move it.
+    pub copied_at: i64,
     pub pinned: bool,
 }
 
@@ -46,7 +48,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 const SELECT_COLS: &str =
-    "id, kind, text, image_path, width, height, source_app, created_at, updated_at, pinned";
+    "id, kind, text, image_path, width, height, source_app, created_at, updated_at, copied_at, pinned";
 
 /// Display order: pinned items first, each group newest first.
 const DISPLAY_ORDER: &str = "pinned DESC, sort_key DESC";
@@ -62,7 +64,8 @@ fn row_to_item(row: &Row) -> rusqlite::Result<Item> {
         source_app: row.get(6)?,
         created_at: row.get(7)?,
         updated_at: row.get(8)?,
-        pinned: row.get(9)?,
+        copied_at: row.get(9)?,
+        pinned: row.get(10)?,
     })
 }
 
@@ -124,7 +127,8 @@ impl Store {
             conn.execute_batch("ALTER TABLE items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")?;
         }
         if !has_column("copied_at")? {
-            // One transaction: items left at 0 would count as expired.
+            // Older versions did not tell a copy from an edit, so the later of the two is
+            // used. One transaction, or a crash in between would leave the items at 0.
             conn.execute_batch(
                 "BEGIN;
                  ALTER TABLE items ADD COLUMN copied_at INTEGER NOT NULL DEFAULT 0;
@@ -847,6 +851,7 @@ mod tests {
         // Assert
         assert_eq!(texts(&items), vec!["new", "old"]);
         assert!(items.iter().all(|i| !i.pinned));
+        assert_eq!(items.iter().map(|i| i.copied_at).collect::<Vec<_>>(), vec![9, 5]);
         assert_eq!(texts(&reopened), vec!["old", "new"]);
         assert!(reopened[0].pinned);
         std::fs::remove_dir_all(&dir).unwrap();
