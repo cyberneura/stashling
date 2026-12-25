@@ -32,6 +32,7 @@ mod pasteboard;
 mod pasteboard;
 mod revolver;
 mod settings;
+mod source_app;
 mod store;
 mod text_tools;
 mod update;
@@ -45,6 +46,7 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
+use source_app::SourceApp;
 use store::{Item, NewContent, Store};
 use tauri::menu::{CheckMenuItem, Menu, MenuItem, PredefinedMenuItem, Submenu};
 use tauri::tray::TrayIconBuilder;
@@ -62,8 +64,10 @@ const EVENT_HISTORY_CHANGED: &str = "history-changed";
 const EVENT_PANEL_SHOWN: &str = "panel-shown";
 const EVENT_BUFFER_CHANGED: &str = "buffer-changed";
 const EVENT_REVOLVER_CHANGED: &str = "revolver-changed";
+const EVENT_PAUSED_CHANGED: &str = "paused-changed";
 const KV_BUFFER: &str = "buffer";
 const KV_BUFFER_ENABLED: &str = "buffer_enabled";
+const KV_PAUSED: &str = "paused";
 const OCR_CAPTURE_FILE: &str = "ocr-capture.png";
 
 struct Hotkeys {
@@ -87,6 +91,8 @@ struct AppState {
     own_change: AtomicIsize,
     buffer: Mutex<String>,
     buffer_enabled: AtomicBool,
+    /// Copies are not recorded. Changed only while `clip_lock` is held.
+    paused: AtomicBool,
     revolver: Mutex<Revolver>,
     tools: Mutex<Tools>,
     hotkeys: Mutex<Hotkeys>,
@@ -102,6 +108,7 @@ struct AppState {
 }
 
 struct TrayItems {
+    pause: CheckMenuItem<Wry>,
     buffer: CheckMenuItem<Wry>,
     revolver_stop: MenuItem<Wry>,
     typing_stop: MenuItem<Wry>,
@@ -137,13 +144,12 @@ fn item_content(item: &Item) -> CmdResult<Content> {
     }
 }
 
-fn record(app: &AppHandle, content: Content) {
+fn record(app: &AppHandle, content: Content, source: Option<SourceApp>) {
     let state = app.state::<AppState>();
-    let source = pasteboard::frontmost_app_name();
     let added = {
         let store = state.store.lock().unwrap();
         let result = match &content {
-            Content::Text(text) => store.add(NewContent::Text(text), source.as_deref()),
+            Content::Text(text) => store.add(NewContent::Text(text), source.as_ref()),
             Content::Png {
                 bytes,
                 width,
@@ -165,7 +171,7 @@ fn record(app: &AppHandle, content: Content) {
                         width: *width,
                         height: *height,
                     },
-                    source.as_deref(),
+                    source.as_ref(),
                 )
             }
         };
@@ -254,13 +260,24 @@ fn start_watcher(app: AppHandle) {
                     continue;
                 }
                 last = count;
-                if count == state.own_change.load(Ordering::SeqCst) {
+                if count == state.own_change.load(Ordering::SeqCst) || state.paused.load(Ordering::SeqCst) {
                     continue;
                 }
                 count
             };
+            let source = pasteboard::frontmost_app();
+            let wanted = || {
+                !state.paused.load(Ordering::SeqCst)
+                    && !source_app::is_ignored(&state.config.lock().unwrap().ignored_apps, source.as_ref())
+            };
+            if !wanted() {
+                continue;
+            }
             if let Some(content) = pasteboard::read(count) {
-                record(&app, content);
+                // Reading an image takes a while; it may have been paused or the app added meanwhile.
+                if wanted() {
+                    record(&app, content, source);
+                }
             }
         }
     });
@@ -395,6 +412,53 @@ fn handle_request(app: &AppHandle, request: inbox::Request) -> CmdResult<()> {
         }
     }
     Ok(())
+}
+
+// ---------------------------------------------------------------- pause
+
+/// Stops or resumes recording copies; kept across restarts. What the user asks Stashling
+/// itself to add (split, translate, OCR copy, the CLI) is still added. A copy counts as made
+/// when the watcher notices it, so one made just before pausing may be left out too.
+fn set_paused(app: &AppHandle, paused: bool) -> CmdResult<()> {
+    let state = app.state::<AppState>();
+    let saved = state
+        .store
+        .lock()
+        .unwrap()
+        .kv_set(KV_PAUSED, if paused { "1" } else { "0" });
+    // Without the saved state a restart would resume recording by itself, so pausing goes
+    // ahead but the failure is reported.
+    if paused || saved.is_ok() {
+        let _guard = state.clip_lock.lock().unwrap();
+        if !paused && state.paused.load(Ordering::SeqCst) {
+            // The watcher may not have seen the last copy made while paused; treated as our
+            // own change, it is not recorded now either.
+            state.own_change.store(pasteboard::change_count(), Ordering::SeqCst);
+        }
+        state.paused.store(paused, Ordering::SeqCst);
+    }
+    let now = state.paused.load(Ordering::SeqCst);
+    if let Some(items) = app.try_state::<TrayItems>() {
+        let _ = items.pause.set_checked(now);
+    }
+    let _ = app.emit(EVENT_PAUSED_CHANGED, now);
+    saved.map_err(|e| format!("Could not save whether recording is paused: {e}"))
+}
+
+#[tauri::command]
+fn recording_paused(state: State<'_, AppState>) -> bool {
+    state.paused.load(Ordering::SeqCst)
+}
+
+#[tauri::command]
+fn recording_set_paused(app: AppHandle, paused: bool) -> CmdResult<()> {
+    set_paused(&app, paused)
+}
+
+/// The apps in the history, to pick the ones not to record from.
+#[tauri::command]
+fn source_apps(state: State<'_, AppState>) -> CmdResult<Vec<SourceApp>> {
+    state.store.lock().unwrap().source_apps().map_err(err)
 }
 
 // ---------------------------------------------------------------- copy buffer
@@ -1722,7 +1786,7 @@ fn ocr_copy_inner(app: &AppHandle) -> CmdResult<Option<usize>> {
     let chars = text.chars().count();
     let content = Content::Text(text);
     write_clipboard(&state, &content)?;
-    record(app, content);
+    record(app, content, pasteboard::frontmost_app());
     Ok(Some(chars))
 }
 
@@ -1957,6 +2021,14 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         state.buffer_enabled.load(Ordering::SeqCst),
         None::<&str>,
     )?;
+    let pause = CheckMenuItem::with_id(
+        app,
+        "pause",
+        "Pause Recording",
+        true,
+        state.paused.load(Ordering::SeqCst),
+        None::<&str>,
+    )?;
     let buffer_open = MenuItem::with_id(app, "buffer_open", "Open Copy Buffer…", true, None::<&str>)?;
     let revolver_stop = MenuItem::with_id(app, "revolver_stop", "Stop Revolver", false, None::<&str>)?;
     let typing_stop = MenuItem::with_id(app, "typing_stop", "Stop Typing", false, None::<&str>)?;
@@ -1987,6 +2059,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
             &check_for_updates,
             &sep()?,
             &show,
+            &pause,
             &clear,
             &sep()?,
             &buffer,
@@ -2002,6 +2075,7 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         ],
     )?;
     app.manage(TrayItems {
+        pause: pause.clone(),
         buffer: buffer.clone(),
         revolver_stop: revolver_stop.clone(),
         typing_stop: typing_stop.clone(),
@@ -2027,6 +2101,14 @@ fn build_tray(app: &AppHandle) -> tauri::Result<()> {
         .menu(&menu)
         .on_menu_event(|app, event| match event.id().as_ref() {
             "show" => show_panel(app),
+            "pause" => {
+                let paused = !app.state::<AppState>().paused.load(Ordering::SeqCst);
+                if let Err(e) = set_paused(app, paused) {
+                    // The panel, which shows other errors, may be closed.
+                    let kind = tauri_plugin_dialog::MessageDialogKind::Error;
+                    update::inform(app, e, "Pause Recording", kind);
+                }
+            }
             "clear_15m" => clear_history_from_menu(app, ClearRange::Minutes15),
             "clear_24h" => clear_history_from_menu(app, ClearRange::Hours24),
             "clear_all" => clear_history_from_menu(app, ClearRange::All),
@@ -2135,6 +2217,9 @@ fn main() -> std::process::ExitCode {
             type_item,
             delete_items,
             clear_history,
+            recording_paused,
+            recording_set_paused,
+            source_apps,
             open_tools,
             tools_state,
             tools_pick,
@@ -2179,6 +2264,8 @@ fn main() -> std::process::ExitCode {
                 .map_err(|e| format!("cannot open history database: {e}"))?;
             let buffer = store.kv_get(KV_BUFFER).ok().flatten().unwrap_or_default();
             let buffer_enabled = store.kv_get(KV_BUFFER_ENABLED).ok().flatten().as_deref() == Some("1");
+            // Unreadable counts as paused: the panel shows it, unlike a recording nobody wanted.
+            let paused = store.kv_get(KV_PAUSED).map_or(true, |v| v.as_deref() == Some("1"));
             let cfg_path = config::config_path();
             if let Err(e) = config::ensure_file(&cfg_path) {
                 eprintln!("stashling: cannot create {}: {e}", cfg_path.display());
@@ -2197,6 +2284,7 @@ fn main() -> std::process::ExitCode {
                 own_change: AtomicIsize::new(-1),
                 buffer: Mutex::new(buffer),
                 buffer_enabled: AtomicBool::new(buffer_enabled),
+                paused: AtomicBool::new(paused),
                 revolver: Mutex::new(Revolver::default()),
                 tools: Mutex::new(Tools::default()),
                 hotkeys: Mutex::new(Hotkeys {

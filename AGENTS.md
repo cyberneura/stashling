@@ -31,6 +31,7 @@ src-tauri/src/
   text_tools.rs           Split, reflow (ported from home-files/rust/reflow-clipboard-text), Japanese detection
   ocr.rs                  OCR copy (lets the user pick a region with `screencapture -i` and reads the text with Vision (objc2-vision))
   qr.rs                   QR code SVG (non-ASCII uses UTF-8 ECI + byte mode; `QrCode::new` puts Japanese in Kanji mode and garbles it)
+  source_app.rs           The app a copy came from and matching it against `ignored_apps`
   revolver.rs             clipboard-revolver (copies entries one after another)
   keytype.rs              Type feature that sends keystrokes one character at a time (ported from pbtype; US layout key code table)
   cli.rs                  `stashling add / revolver / palette` (handled and exits before Tauri is built)
@@ -46,7 +47,7 @@ src-tauri/src/
   chat_agent.rs           Starts the chat AI (Claude Code / Codex / fm) as a child process and relays stdin/stdout to the chat window
 src/lib/chat/             Chat screen (ChatView / ChatLog / ChatQuestion) and conversation state (chat.svelte.ts)
 src/lib/ToolsView.svelte Tools window (reused by switching between Revolver / Palette)
-src/lib/settings/         Settings window (SettingsView: General / OCR / Type & Revolver / AI / Commands / Permissions / About, HotkeyInput)
+src/lib/settings/         Settings window (SettingsView: General / Privacy / OCR / Type & Revolver / AI / Commands / Permissions / About, HotkeyInput)
 src/lib/platform.ts       Windows detection (userAgent) and the modifier key for in-window shortcuts (⌘ / Ctrl)
 src/lib/tooltip.ts        Custom tooltip (`use:tooltip`). The title attribute is not used because it shows up slowly
 vendor/beckwell-ai-chat/  Chat engine (git submodule). Imported as `$ai-chat/...`
@@ -72,6 +73,9 @@ skills/stashling/         Agent skill (linked from ~/.claude/skills/stashling)
   above the editor. They replace it with `execCommand('insertText')`, so ⌘Z undoes them
 - Pinned items (`items.pinned`) form their own group above the others: moving stays within the group and `prune` skips
   them. Results that the panel should show are selected by id (`reveal`), not as row 0, which may be a pinned item
+- Pause Recording is state (`kv`), not config: the watcher keeps advancing `last` while paused, and resuming marks the
+  current change as `own_change`, so the last copy made while paused is never picked up. `ignored_apps` is checked
+  before the clipboard is read. An entry goes by `id` (bundle identifier / executable name) because names are localized
 - Clear History and `keep_days` go by `items.copied_at`, not `updated_at`, which editing also moves. They skip pinned
   items. Clearing deletes only what the question counted, then runs VACUUM and truncates the WAL so the text
   does not stay in the files (`secure_delete` is on for every other delete)
@@ -100,7 +104,7 @@ skills/stashling/         Agent skill (linked from ~/.claude/skills/stashling)
   (so passwords on screen do not stay in Notification Center). Without the Screen Recording permission only the
   wallpaper is captured, so this is checked before capturing
 - The settings window rewrites config.yaml line by line (yaml-edit is not used because its dependencies are heavy). It
-  edits only the lines of keys that changed (commands is rewritten as a whole), reads the result back, and does not
+  edits only the lines of keys that changed (commands and ignored_apps are rewritten as a whole), reads the result back, and does not
   write if it does not match the form or a key outside the form changed.
   Hotkeys are switched before the file is written; if one cannot be registered, it is reverted to the previous key and
   nothing is saved (keeping the file and the running settings in sync).

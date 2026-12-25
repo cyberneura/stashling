@@ -19,6 +19,7 @@ it works on macOS and Windows.
 - [A palette of copy buttons, also from the command line](#a-palette-of-copy-buttons-also-from-the-command-line)
 - [Ask Claude Code, Codex or fm about an item](#ask-claude-code-codex-or-fm-about-an-item)
 - [Copies from password managers are not kept](#copies-from-password-managers-are-not-kept)
+- [Pause recording, or leave out an app](#pause-recording-or-leave-out-an-app)
 - [Clear the history, or let it expire](#clear-the-history-or-let-it-expire)
 - [Copy the text in a part of the screen](#copy-the-text-in-a-part-of-the-screen)
 - [Update from the menu](#update-from-the-menu)
@@ -152,6 +153,14 @@ macOS only.
 
 Password managers mark what they copy as private. Stashling does not record those copies, on macOS and on Windows.
 The history is kept only on your computer.
+
+## Pause recording, or leave out an app
+
+Some apps do not mark private copies. Choose **Pause Recording** in the menu bar icon's menu before you handle something
+that should not be kept. The history window shows **Paused · Resume** until you click it, also after a restart, and
+nothing you copied meanwhile appears later.
+
+To never record an app, add it under Settings → Privacy: pick it from the apps in your history, or type its name.
 
 ## Clear the history, or let it expire
 
