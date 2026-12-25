@@ -19,6 +19,7 @@ it works on macOS and Windows.
 - [A palette of copy buttons, also from the command line](#a-palette-of-copy-buttons-also-from-the-command-line)
 - [Ask Claude Code, Codex or fm about an item](#ask-claude-code-codex-or-fm-about-an-item)
 - [Copies from password managers are not kept](#copies-from-password-managers-are-not-kept)
+- [Clear the history, or let it expire](#clear-the-history-or-let-it-expire)
 - [Copy the text in a part of the screen](#copy-the-text-in-a-part-of-the-screen)
 - [Update from the menu](#update-from-the-menu)
 
@@ -151,6 +152,15 @@ macOS only.
 
 Password managers mark what they copy as private. Stashling does not record those copies, on macOS and on Windows.
 The history is kept only on your computer.
+
+## Clear the history, or let it expire
+
+Copied a password from an app that does not mark it, or about to share your screen? Choose **Clear History** in the
+menu bar icon's menu (or Settings → General) and delete what you copied in the last 15 minutes, in the last 24 hours,
+or everything. Stashling tells you how many items will go and asks first.
+
+To clean up on its own, set **Keep history for** in Settings to 1, 7, 30 or 90 days. Items you copied longer ago are
+then deleted. Pinned items are always kept.
 
 ## Copy the text in a part of the screen
 

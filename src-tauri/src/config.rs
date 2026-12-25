@@ -31,6 +31,9 @@ type_interval_ms: 100
 # Oldest items beyond this count are deleted.
 max_items: 2000
 
+# Items last copied more than this many days ago are deleted. 0 = keep them.
+keep_days: 0
+
 # Commands offered from the "Run command" action. The item text is passed as $1.
 # If the command does not contain $1, ` "$1"` is appended.
 commands:
@@ -76,6 +79,8 @@ pub struct Config {
     pub ocr_copy_enabled: bool,
     pub ocr_copy_hotkey: String,
     pub max_items: i64,
+    /// 0 or less: keep them.
+    pub keep_days: i64,
     pub type_delay_seconds: u64,
     pub type_interval_ms: u64,
     pub commands: Vec<UserCommand>,
@@ -117,6 +122,7 @@ impl Default for Config {
             ocr_copy_enabled: false,
             ocr_copy_hotkey: default_hotkey("Shift+Command+2"),
             max_items: 2000,
+            keep_days: 0,
             type_delay_seconds: 3,
             type_interval_ms: 100,
             commands: Vec::new(),

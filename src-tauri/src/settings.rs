@@ -19,6 +19,7 @@ pub const PROVIDERS: [&str; 2] = ["openai", "anthropic"];
 pub struct SettingsForm {
     pub hotkey: String,
     pub max_items: i64,
+    pub keep_days: i64,
     pub ocr_copy_enabled: bool,
     pub ocr_copy_hotkey: String,
     pub type_delay_seconds: u64,
@@ -38,6 +39,7 @@ impl SettingsForm {
         Self {
             hotkey: c.hotkey.clone(),
             max_items: c.max_items,
+            keep_days: c.keep_days.max(0),
             ocr_copy_enabled: c.ocr_copy_enabled,
             ocr_copy_hotkey: c.ocr_copy_hotkey.clone(),
             type_delay_seconds: c.type_delay_seconds,
@@ -83,6 +85,9 @@ impl SettingsForm {
         if self.max_items < 1 {
             out.push("Items to keep must be at least 1".into());
         }
+        if self.keep_days < 0 {
+            out.push("Days to keep the history must be 0 (forever) or more".into());
+        }
         if self.type_delay_seconds < 1 {
             out.push("Type countdown must be at least 1 second".into());
         }
@@ -123,9 +128,10 @@ pub fn apply(source: &str, form: &SettingsForm) -> Result<String, String> {
     let old = SettingsForm::from_config(&config::parse(base)?);
     let mut lines: Vec<String> = base.lines().map(str::to_string).collect();
 
-    let top: [(&str, String, String); 8] = [
+    let top: [(&str, String, String); 9] = [
         ("hotkey", scalar(&old.hotkey), scalar(&form.hotkey)),
         ("max_items", old.max_items.to_string(), form.max_items.to_string()),
+        ("keep_days", old.keep_days.to_string(), form.keep_days.to_string()),
         ("ocr_copy_enabled", old.ocr_copy_enabled.to_string(), form.ocr_copy_enabled.to_string()),
         ("ocr_copy_hotkey", scalar(&old.ocr_copy_hotkey), scalar(&form.ocr_copy_hotkey)),
         ("type_delay_seconds", old.type_delay_seconds.to_string(), form.type_delay_seconds.to_string()),
@@ -177,6 +183,7 @@ fn untouched(text: &str) -> Option<serde_yaml::Value> {
     for key in [
         "hotkey",
         "max_items",
+        "keep_days",
         "ocr_copy_enabled",
         "ocr_copy_hotkey",
         "type_delay_seconds",

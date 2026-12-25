@@ -22,6 +22,7 @@ Website: https://www.cyberneura.com/app/stashling
 - **Revolver and Palette.** Check several items, then copy them one after another with ⌘B from any app, or get one
   copy button per entry. The `stashling` command line tool opens them too.
 - **Chat about an item** with Claude Code, Codex or fm, using the CLI already on your Mac.
+- **Clear the history** of the last 15 minutes, the last 24 hours or all of it, or let old items expire.
 - **Private copies stay out.** Copies that password managers mark as private are not recorded, and the history stays
   on your computer.
 - **Updates from the menu.** **Check for Updates…** in the menu bar icon's menu installs a new version and restarts.
@@ -48,6 +49,12 @@ on its own.
   Copies marked as concealed or transient by password managers (the nspasteboard.org types) are not recorded.
 - Copying something that is already in the history moves it to the top instead of adding a duplicate.
 - Search (all space-separated terms must match), keyboard navigation and quick paste with ⌘1–⌘9.
+- Clear the history from the menu bar (**Clear History**) or Settings → General: the last 15 minutes, the last 24
+  hours, or all. Stashling says how many items it will delete and asks first; there is no undo. With **Keep history
+  for** (`keep_days`), items are also deleted once they are older than 1, 7, 30 or 90 days (checked at startup and
+  every hour). Both go by when an item was last copied or added; editing or pasting it does not count. Pinned items
+  are kept, and so are the copy buffer, the clipboard itself and the entries of an open Revolver or Palette window.
+  Image files are deleted with their items, and deleted text is overwritten in the database file.
 - Drag the handle on the left of an item to reorder the history.
 - Pin an item (📌 or ⌘P) to keep it above all others. Pinned items do not count toward `max_items` and are not removed
   when the history is full. Copying the same content again or editing the text keeps the pin. You can reorder pinned
@@ -208,6 +215,7 @@ revolver_prev_hotkey: Command+Shift+B
 ocr_copy_enabled: false               # OCR copy (needs Screen Recording permission)
 ocr_copy_hotkey: Shift+Command+2
 max_items: 2000                       # pinned items do not count
+keep_days: 0                          # delete items last copied more days ago; 0 = keep them
 type_delay_seconds: 3                 # countdown before typing (at least 1)
 type_interval_ms: 100                 # per character; raise it for slow VNC links
 

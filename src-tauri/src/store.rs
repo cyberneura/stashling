@@ -93,6 +93,8 @@ impl Store {
     fn init(conn: Connection) -> rusqlite::Result<Self> {
         conn.execute_batch(
             "PRAGMA journal_mode = WAL;
+             -- Deleted text is overwritten in the file rather than left in free pages.
+             PRAGMA secure_delete = ON;
              CREATE TABLE IF NOT EXISTS items (
                  id INTEGER PRIMARY KEY AUTOINCREMENT,
                  kind TEXT NOT NULL,
@@ -301,6 +303,73 @@ impl Store {
             params![pinned, key, id],
         )?;
         Ok(self.get(id)?.is_some())
+    }
+
+    /// `(id, copied_at)` of the items last copied at `since` (ms) or later, all of them for
+    /// None. Pinned items are left out. Not `updated_at`: editing an old item does not make
+    /// it recent.
+    pub fn clearable(&self, since: Option<i64>) -> rusqlite::Result<Vec<(i64, i64)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, copied_at FROM items WHERE pinned = 0 AND (?1 IS NULL OR copied_at >= ?1)")?;
+        let rows = stmt.query_map([since], |r| Ok((r.get(0)?, r.get(1)?)))?;
+        rows.collect()
+    }
+
+    /// Deletes what `clearable` returned, except items pinned or copied again since, and
+    /// leaves none of their text in the database files.
+    pub fn clear(&self, items: &[(i64, i64)]) -> rusqlite::Result<()> {
+        let tx = self.conn.unchecked_transaction()?;
+        for (id, copied_at) in items {
+            tx.execute(
+                "DELETE FROM items WHERE id = ?1 AND copied_at = ?2 AND pinned = 0",
+                [id, copied_at],
+            )?;
+        }
+        tx.commit()?;
+        // The rows are gone whatever happens below, so a failure is not the caller's. VACUUM
+        // also drops what was deleted before `secure_delete` was in use.
+        if let Err(e) = self.conn.execute_batch("VACUUM") {
+            eprintln!("stashling: cannot compact the history database: {e}");
+        }
+        self.truncate_wal();
+        Ok(())
+    }
+
+    /// Deletes the items last copied before `before` (ms) except pinned ones; returns the
+    /// number of deleted rows and the image paths among them.
+    pub fn expire(&self, before: i64) -> rusqlite::Result<(usize, Vec<String>)> {
+        let removed: Vec<Option<String>> = {
+            let mut stmt = self.conn.prepare(
+                "DELETE FROM items WHERE pinned = 0 AND copied_at < ?1 RETURNING image_path",
+            )?;
+            let rows = stmt.query_map([before], |r| r.get(0))?;
+            rows.collect::<rusqlite::Result<_>>()?
+        };
+        if !removed.is_empty() {
+            self.truncate_wal();
+        }
+        Ok((removed.len(), removed.into_iter().flatten().collect()))
+    }
+
+    /// The write-ahead log keeps earlier versions of the pages, with the deleted text in them.
+    fn truncate_wal(&self) {
+        // Reports a log it could not empty as a value, not as an error.
+        let busy = self
+            .conn
+            .query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| r.get::<_, bool>(0));
+        if !matches!(busy, Ok(false)) {
+            eprintln!("stashling: cannot empty the history log: {busy:?}");
+        }
+    }
+
+    /// Image paths of all items.
+    pub fn image_paths(&self) -> rusqlite::Result<Vec<String>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT image_path FROM items WHERE image_path IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| r.get(0))?;
+        rows.collect()
     }
 
     /// Moves `id` so it sits directly below `above_id` (or at the top when `above_id`
@@ -670,6 +739,89 @@ mod tests {
         assert_eq!(texts(&found), vec!["note old", "note newest", "note new"]);
     }
 
+    fn set_copied_at(s: &Store, id: i64, at: i64) {
+        s.conn
+            .execute("UPDATE items SET copied_at = ?1 WHERE id = ?2", [at, id])
+            .unwrap();
+    }
+
+    #[test]
+    fn clear_removes_the_recent_items_only() {
+        // Arrange
+        let s = Store::open_in_memory().unwrap();
+        let old = add_text(&s, "old");
+        let pinned = add_text(&s, "pinned");
+        let image = s
+            .add(NewContent::Image { path: "/img/r.png", hash: "hr", width: 1, height: 1 }, None)
+            .unwrap()
+            .0;
+        for (id, at) in [(old.id, 100), (pinned.id, 200), (image.id, 200)] {
+            set_copied_at(&s, id, at);
+        }
+        s.set_pinned(pinned.id, true).unwrap();
+        // Editing is not copying.
+        s.update_text(old.id, "old, edited").unwrap();
+        // Act
+        let found = s.clearable(Some(200)).unwrap();
+        add_text(&s, "copied while the question was open");
+        s.clear(&found).unwrap();
+        // Assert
+        assert_eq!(found, vec![(image.id, 200)]);
+        assert!(s.image_paths().unwrap().is_empty());
+        assert_eq!(
+            texts(&s.list("", 10, 0).unwrap()),
+            vec!["pinned", "copied while the question was open", "old, edited"]
+        );
+    }
+
+    #[test]
+    fn clearing_everything_keeps_pinned_items_and_leaves_no_text_in_the_files() {
+        // Arrange
+        let dir = std::env::temp_dir().join(format!("stashling-clear-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("history.sqlite3");
+        let s = Store::open(&path).unwrap();
+        let keep = add_text(&s, "keep-me");
+        for i in 0..200 {
+            add_text(&s, &format!("very-secret-{i}"));
+        }
+        let late = add_text(&s, "pinned while the question was open");
+        let again = add_text(&s, "copied again while the question was open");
+        set_copied_at(&s, again.id, 1);
+        s.set_pinned(keep.id, true).unwrap();
+        // Act
+        let found = s.clearable(None).unwrap();
+        s.set_pinned(late.id, true).unwrap();
+        add_text(&s, "copied again while the question was open");
+        s.clear(&found).unwrap();
+        // Assert
+        assert_eq!(found.len(), 202);
+        assert_eq!(s.count().unwrap(), 3);
+        for file in std::fs::read_dir(&dir).unwrap() {
+            let bytes = std::fs::read(file.unwrap().path()).unwrap();
+            assert!(!bytes.windows(11).any(|w| w == b"very-secret"));
+        }
+        drop(s);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn expire_removes_items_copied_before_the_limit() {
+        // Arrange
+        let s = Store::open_in_memory().unwrap();
+        for (t, at) in [("expired", 99), ("kept", 100), ("pinned", 1), ("copied again", 1)] {
+            let id = add_text(&s, t).id;
+            set_copied_at(&s, id, at);
+            s.set_pinned(id, t == "pinned").unwrap();
+        }
+        add_text(&s, "copied again");
+        // Act
+        let removed = s.expire(100).unwrap();
+        // Assert
+        assert_eq!(removed, (1, vec![]));
+        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["pinned", "copied again", "kept"]);
+    }
+
     #[test]
     fn a_database_of_an_older_version_is_upgraded() {
         // Arrange: the schema of 0.12
@@ -692,6 +844,7 @@ mod tests {
         // Act
         let s = Store::open(&path).unwrap();
         let items = s.list("", 10, 0).unwrap();
+        assert_eq!(s.clearable(Some(9)).unwrap(), vec![(items[0].id, 9)]);
         s.set_pinned(items[1].id, true).unwrap();
         drop(s);
         let reopened = Store::open(&path).unwrap().list("", 10, 0).unwrap();

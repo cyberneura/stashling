@@ -3,7 +3,7 @@
   import { onMount, untrack } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import { getCurrentWindow } from '@tauri-apps/api/window';
-  import { api, errorText, type AboutInfo, type SettingsForm, type SettingsPage } from '../api';
+  import { api, errorText, type AboutInfo, type ClearRange, type SettingsForm, type SettingsPage } from '../api';
   import { builtLine } from '../built';
   import HotkeyInput from './HotkeyInput.svelte';
   import appIcon from '../../../src-tauri/icons/128x128.png';
@@ -36,6 +36,7 @@
   let about = $state<AboutInfo | null>(null);
   let message = $state<{ text: string; error: boolean } | null>(null);
   let saving = $state(false);
+  let clearRange = $state<ClearRange>('minutes15');
 
   const clone = (f: SettingsForm): SettingsForm => JSON.parse(JSON.stringify(f));
   const dirty = $derived(!!page && !!form && JSON.stringify(form) !== JSON.stringify(page.form));
@@ -138,6 +139,11 @@
     }
   }
 
+  const KEEP_DAYS = [0, 1, 7, 30, 90];
+  /** With the value of a hand-edited config.yaml, so saving other settings does not change it. */
+  const keepOptions = $derived(
+    [...new Set([...KEEP_DAYS, page?.form.keepDays ?? 0])].sort((a, b) => a - b)
+  );
   const modelPlaceholder = $derived(form?.aiProvider === 'anthropic' ? 'claude-haiku-4-5' : 'gpt-6-luna');
 </script>
 
@@ -179,6 +185,29 @@
             <input type="number" min="1" class="input w-28" bind:value={form.maxItems} />
             <span class="hint">Oldest items beyond this count are deleted. Pinned items do not count and stay.</span>
           </label>
+          <label class="field">
+            <span class="label">Keep history for</span>
+            <select class="input w-28" bind:value={form.keepDays}>
+              {#each keepOptions as days (days)}
+                <option value={days}>{days === 0 ? 'Forever' : days === 1 ? '1 day' : `${days} days`}</option>
+              {/each}
+            </select>
+            <span class="hint">
+              Items last copied longer ago are deleted without asking, at startup and once an hour. Pinned items stay.
+            </span>
+          </label>
+          <div class="field">
+            <span class="label">Clear history</span>
+            <select class="input w-40" aria-label="Range to clear" bind:value={clearRange}>
+              <option value="minutes15">Last 15 minutes</option>
+              <option value="hours24">Last 24 hours</option>
+              <option value="all">All</option>
+            </select>
+            <button class="btn" onclick={() => api.clearHistory(clearRange).catch((e) => (message = { text: errorText(e), error: true }))}>
+              Clear…
+            </button>
+            <span class="hint">Asks first. Pinned items, the copy buffer and the settings are kept.</span>
+          </div>
           <label class="field">
             <span class="label">Launch at Login</span>
             <input type="checkbox" checked={page.login.enabled} onchange={(e) => setLogin(e.currentTarget.checked)} />

@@ -72,6 +72,9 @@ skills/stashling/         Agent skill (linked from ~/.claude/skills/stashling)
   above the editor. They replace it with `execCommand('insertText')`, so ⌘Z undoes them
 - Pinned items (`items.pinned`) form their own group above the others: moving stays within the group and `prune` skips
   them. Results that the panel should show are selected by id (`reveal`), not as row 0, which may be a pinned item
+- Clear History and `keep_days` go by `items.copied_at`, not `updated_at`, which editing also moves. They skip pinned
+  items. Clearing deletes only what the question counted, then runs VACUUM and truncates the WAL so the text
+  does not stay in the files (`secure_delete` is on for every other delete)
 - 2D codes (QR) are generated as SVG with the Rust `qrcode` crate and shown in a dialog inside the panel
 - Text is edited directly in the preview area (textarea) on the right of the panel and saved 400ms after input, and
   before switching items or running an action.
