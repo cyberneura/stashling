@@ -177,7 +177,7 @@
           <label class="field">
             <span class="label">Items to keep</span>
             <input type="number" min="1" class="input w-28" bind:value={form.maxItems} />
-            <span class="hint">Oldest items beyond this count are deleted.</span>
+            <span class="hint">Oldest items beyond this count are deleted. Pinned items do not count and stay.</span>
           </label>
           <label class="field">
             <span class="label">Launch at Login</span>

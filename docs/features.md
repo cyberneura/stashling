@@ -7,6 +7,7 @@ it works on macOS and Windows.
 ![Searching the history, unindenting a code snippet in the editor and showing a URL as a QR code](images/demo.gif)
 
 - [Paste from the history into the app you were using](#paste-from-the-history-into-the-app-you-were-using)
+- [Pin the items you use often](#pin-the-items-you-use-often)
 - [Find an item with several words](#find-an-item-with-several-words)
 - [Fix the text before you paste it](#fix-the-text-before-you-paste-it)
 - [Actions on each item, with AI ones marked](#actions-on-each-item-with-ai-ones-marked)
@@ -33,6 +34,15 @@ Copying something that is already in the history moves it to the top instead of 
 
 On macOS, pasting needs Accessibility permission. Without it, Stashling copies the item and you paste it yourself.
 
+## Pin the items you use often
+
+Point at an item and click the pin (or press ⌘P). Pinned items stay at the top of the list with a pin mark, and
+Stashling keeps them when the history is full and old items are removed. They stay pinned when you copy the same text
+again or edit it. Drag the handle to put them in the order you want, and press ⌘1 to ⌘9 to paste them. Check
+several pinned items and open the Palette to get a copy button for each.
+
+When the history opens, the latest copy is still the selected item, so ↵ pastes that.
+
 ## Find an item with several words
 
 ![Typing "cyberneura stash" leaves the two items that contain both words](images/search.png)
@@ -57,7 +67,7 @@ The buttons above it change the selection, or all the text when nothing is selec
 
 ![Pointing at an item shows its action buttons; the translate and chat buttons have a gold AI badge](images/actions.png)
 
-Point at an item and its actions appear: run a command, split, type, show as a QR code, translate, chat and delete.
+Point at an item and its actions appear: run a command, split, type, show as a QR code, translate, chat, pin and delete.
 Every action that sends the text to an AI service has a gold **AI** badge, so you do not send a password or a
 private note by accident. Translate is Japanese ↔ English by default and needs an OpenAI or Anthropic API key in the
 settings.

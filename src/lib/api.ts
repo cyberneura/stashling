@@ -11,6 +11,9 @@ export type Item = {
   sourceApp: string | null;
   createdAt: number;
   updatedAt: number;
+  /** Last copied or added; editing does not move it. */
+  copiedAt: number;
+  pinned: boolean;
 };
 
 export type UserCommand = { name: string; command: string };
@@ -55,8 +58,9 @@ export const api = {
   deleteItem: (id: number) => invoke<void>('delete_item', { id }),
   updateItemText: (id: number, text: string) => invoke<void>('update_item_text', { id, text }),
   moveItem: (id: number, aboveId: number | null) => invoke<void>('move_item', { id, aboveId }),
+  pinItem: (id: number, pinned: boolean) => invoke<void>('pin_item', { id, pinned }),
   addText: (text: string) => invoke<Item>('add_text', { text }),
-  splitItem: (id: number, mode: 'lines' | 'paragraphs') => invoke<number>('split_item', { id, mode }),
+  splitItem: (id: number, mode: 'lines' | 'paragraphs') => invoke<{ count: number; firstId: number }>('split_item', { id, mode }),
   reflowText: (text: string) => invoke<string>('reflow_text', { text }),
   unindentText: (text: string) => invoke<string>('unindent_text', { text }),
   smartJoinText: (text: string) => invoke<string>('smart_join_text', { text }),
