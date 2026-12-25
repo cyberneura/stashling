@@ -168,8 +168,16 @@
       const limit = reset && keepLoaded ? Math.max(PAGE, fetched) : PAGE;
       const page = await api.listItems(query, offset, limit);
       if (seq !== loadSeq) return;
+      // The item to select is the first one below the pinned ones, or pinned itself, so
+      // read on while the rows so far are all pinned and do not include it.
+      let last = page;
+      while (reset && wanted && last.length === limit && !page.some((i) => !i.pinned || i.id === wanted)) {
+        last = await api.listItems(query, page.length, limit);
+        if (seq !== loadSeq) return;
+        page.push(...last);
+      }
       fetched = (reset ? 0 : fetched) + page.length;
-      hasMore = page.length === limit;
+      hasMore = last.length === limit;
       for (const row of page) {
         const edit = localEdits.get(row.id);
         if (edit && (edit.seq > seenSeq || unsaved.has(row.id))) row.text = edit.text;
@@ -192,6 +200,15 @@
         items = page;
         const at = keep === null ? -1 : page.findIndex((i) => i.id === keep);
         if (at >= 0) selected = at;
+        if (wanted !== null) {
+          // Not found when a search hides it; the first match is selected then.
+          const target = wanted;
+          wanted = null;
+          if (!editing) {
+            selected = Math.max(0, page.findIndex((i) => (target === 'newest' ? !i.pinned : i.id === target)));
+            scrollSelectedIntoView();
+          }
+        }
         // Only rows on screen stay checked, so a bulk action never touches items
         // the user cannot see (hidden by a search or pushed out by new copies).
         const visible = new Set(page.map((i) => i.id));
@@ -204,6 +221,8 @@
       }
       if (selected >= items.length) selected = Math.max(0, items.length - 1);
     } catch (e) {
+      // Not left for a later, unrelated reload to act on.
+      if (reset && seq === loadSeq) wanted = null;
       showNotice(errorText(e), true);
     } finally {
       if (!reset) loadingMore = false;
@@ -219,6 +238,7 @@
   }
 
   onMount(() => {
+    wanted = 'newest';
     load();
     refreshStatus();
     api.listCommands().then((c) => (commands = c));
@@ -234,10 +254,12 @@
         selected = 0;
         menu = null;
         output = null;
+        wanted = 'newest';
         await load();
         await refreshStatus();
         commands = await api.listCommands();
         listEl?.scrollTo({ top: 0 });
+        scrollSelectedIntoView();
         await tick();
         searchEl?.focus();
       }),
@@ -253,15 +275,26 @@
     return () => unlisten.forEach((p) => p.then((f) => f()));
   });
 
-  /** Shows a new item at the top, unless that would pull the editor away from its item. */
-  function selectTop() {
-    if (!editing) selected = 0;
+  /**
+   * What to select once the list has been read again, by whichever reload gets there. An
+   * item goes by id: new ones are below the pinned items, or among them when the same text
+   * is already pinned. `newest` is the latest copy rather than a pinned item, so ↵ right
+   * after opening still pastes it.
+   */
+  let wanted: number | 'newest' | null = null;
+
+  /** Selects the item unless that would pull the editor away from its own. */
+  function reveal(id: number) {
+    wanted = id;
+    // The reload for the change may have finished before the command returned.
+    return load(true, true);
   }
 
   function onQueryInput() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(() => {
-      selectTop();
+      if (!editing) selected = 0;
+      wanted = query ? null : 'newest';
       load();
     }, 120);
   }
@@ -297,11 +330,26 @@
     await run(item.id, () => api.deleteItem(item.id), false);
   }
 
+  async function togglePin(item: Item) {
+    const pinned = !item.pinned;
+    await run(
+      item.id,
+      async () => {
+        await api.pinItem(item.id, pinned);
+        // A second ⌘P must undo this one even if it comes before the reload.
+        const row = items.find((i) => i.id === item.id);
+        if (row) row.pinned = pinned;
+        await reveal(item.id);
+      },
+      false
+    );
+  }
+
   async function split(item: Item, mode: 'lines' | 'paragraphs') {
-    const n = await run(item.id, () => api.splitItem(item.id, mode));
-    if (n) {
-      selectTop();
-      showNotice(`Split into ${n} items`);
+    const r = await run(item.id, () => api.splitItem(item.id, mode));
+    if (r) {
+      reveal(r.firstId);
+      showNotice(`Split into ${r.count} items`);
     }
   }
 
@@ -369,7 +417,7 @@
   async function translate(item: Item) {
     const r = await run(item.id, () => api.translateItem(item.id));
     if (r) {
-      selectTop();
+      reveal(r.id);
       showNotice('Translated as a new item');
     }
   }
@@ -446,8 +494,7 @@
     output = null;
     if (!text) return;
     try {
-      await api.addText(text);
-      selectTop();
+      reveal((await api.addText(text)).id);
     } catch (e) {
       showNotice(errorText(e), true);
     }
@@ -463,6 +510,12 @@
     if (qr && e.key === 'Escape') {
       e.preventDefault();
       closeQr();
+      return;
+    }
+    // Before the editor's own keys: WebView2 would open its print dialog for Ctrl+P.
+    if (modKey(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'p') {
+      e.preventDefault();
+      if (current && !e.repeat && !output && !qr && busyId === null) togglePin(current);
       return;
     }
     if (e.target === editorEl) {
@@ -516,6 +569,15 @@
     }
   }
 
+  const pointerAt = (e: MouseEvent) => `${e.screenX},${e.screenY}`;
+  let pointer = '';
+
+  // Scrolling to the selected row puts another one under a pointer that did not move; that
+  // must not select it, or ↵ would paste it.
+  function onRowEnter(e: MouseEvent, index: number) {
+    if (!drag && !editing && pointerAt(e) !== pointer) selected = index;
+  }
+
   function onListScroll() {
     if (!listEl || !hasMore) return;
     if (listEl.scrollTop + listEl.clientHeight > listEl.scrollHeight - 200) {
@@ -545,6 +607,11 @@
         break;
       }
     }
+    // An item stays among the pinned ones or among the others.
+    const firstUnpinned = items.findIndex((i) => !i.pinned);
+    const boundary = firstUnpinned === -1 ? items.length : firstUnpinned;
+    const pinned = items.find((i) => i.id === drag?.id)?.pinned;
+    target = pinned ? Math.min(target, boundary) : Math.max(target, boundary);
     drag = { ...drag, target };
     const lr = listEl.getBoundingClientRect();
     if (e.clientY < lr.top + 30) listEl.scrollBy(0, -12);
@@ -583,7 +650,7 @@
   }
 </script>
 
-<svelte:window onkeydown={onKeydown} />
+<svelte:window onkeydown={onKeydown} onmousemove={(e) => (pointer = pointerAt(e))} />
 
 <div class="relative flex h-screen flex-col overflow-hidden rounded-xl border border-zinc-700 bg-zinc-900/97 shadow-2xl">
   <!-- header -->
@@ -659,7 +726,7 @@
           class="row group relative flex min-h-[56px] cursor-pointer items-stretch gap-1 border-b border-zinc-800/70 py-1.5 pr-2 {selected === index ? 'bg-sky-700/60' : 'hover:bg-zinc-800'}"
           class:opacity-40={drag?.id === item.id}
           onclick={() => paste(item)}
-          onmouseenter={() => !drag && !editing && (selected = index)}
+          onmouseenter={(e) => onRowEnter(e, index)}
           role="button"
           tabindex="-1"
           onkeydown={() => {}}
@@ -704,7 +771,7 @@
               <div class="line-clamp-2 text-[13px] leading-snug break-all">{preview(item)}</div>
             {/if}
             <div class="mt-0.5 truncate text-[10px] text-zinc-500">
-              {relativeTime(item.updatedAt)}{item.sourceApp ? ` · ${item.sourceApp}` : ''}
+              {#if item.pinned}<i class="bi bi-pin-angle-fill mr-1 text-amber-400" role="img" aria-label="Pinned"></i>{/if}{relativeTime(item.updatedAt)}{item.sourceApp ? ` · ${item.sourceApp}` : ''}
               {#if item.kind === 'text' && lineCount(item.text) > 1}· {lineCount(item.text)} lines{/if}
               {#if item.kind === 'image'}· {item.width}×{item.height}{/if}
             </div>
@@ -738,6 +805,9 @@
                 </button>
               {/if}
             {/if}
+            <button class="fn hover:bg-amber-300!" use:tooltip={`${item.pinned ? 'Unpin' : 'Pin to the top'} (${modLabel('P')})`} aria-label={`${item.pinned ? 'Unpin' : 'Pin to the top'} (${modLabel('P')})`} onclick={() => togglePin(item)}>
+              <i class="bi {item.pinned ? 'bi-pin-angle-fill' : 'bi-pin-angle'}"></i>
+            </button>
             <button class="fn hover:bg-red-400!" use:tooltip={`Delete (${modLabel('⌫')})`} aria-label={`Delete (${modLabel('⌫')})`} onclick={() => remove(item)}>
               <i class="bi bi-trash"></i>
             </button>
@@ -832,7 +902,7 @@
     {#if notice}
       <span class={notice.error ? 'text-red-400' : 'text-emerald-400'}>{notice.text}</span>
     {:else}
-      <span>↵ paste</span><span>{modLabel('↵')} copy</span><span>{modLabel('1–9')} quick paste</span><span>{modLabel('E')} edit</span><span>{modLabel('⌫')} delete</span>
+      <span>↵ paste</span><span>{modLabel('↵')} copy</span><span>{modLabel('1–9')} quick paste</span><span>{modLabel('E')} edit</span><span>{modLabel('P')} pin</span><span>{modLabel('⌫')} delete</span>
       <span class="ml-auto">{formatHotkey(hotkey)}</span>
     {/if}
   </div>

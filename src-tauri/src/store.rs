@@ -16,6 +16,7 @@ pub struct Item {
     pub source_app: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    pub pinned: bool,
 }
 
 pub enum NewContent<'a> {
@@ -45,7 +46,10 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 const SELECT_COLS: &str =
-    "id, kind, text, image_path, width, height, source_app, created_at, updated_at";
+    "id, kind, text, image_path, width, height, source_app, created_at, updated_at, pinned";
+
+/// Display order: pinned items first, each group newest first.
+const DISPLAY_ORDER: &str = "pinned DESC, sort_key DESC";
 
 fn row_to_item(row: &Row) -> rusqlite::Result<Item> {
     Ok(Item {
@@ -58,6 +62,7 @@ fn row_to_item(row: &Row) -> rusqlite::Result<Item> {
         source_app: row.get(6)?,
         created_at: row.get(7)?,
         updated_at: row.get(8)?,
+        pinned: row.get(9)?,
     })
 }
 
@@ -105,6 +110,18 @@ impl Store {
                  value TEXT NOT NULL
              );",
         )?;
+        // Databases made before pinning existed have no such column.
+        let has_pinned: bool = conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name = 'pinned')",
+            [],
+            |r| r.get(0),
+        )?;
+        if !has_pinned {
+            conn.execute_batch("ALTER TABLE items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")?;
+        }
+        conn.execute_batch(
+            "CREATE INDEX IF NOT EXISTS items_display ON items(pinned, sort_key)",
+        )?;
         Ok(Self { conn })
     }
 
@@ -125,8 +142,9 @@ impl Store {
             .optional()
     }
 
-    /// Adds content at the top. An identical existing item is moved to the
-    /// top instead of being duplicated; returns `(item, was_new)`.
+    /// Adds content at the top, below the pinned items. An identical existing item is
+    /// moved to the top of its group (it stays pinned) instead of being duplicated;
+    /// returns `(item, was_new)`.
     pub fn add(
         &self,
         content: NewContent,
@@ -174,7 +192,8 @@ impl Store {
         Ok((self.get(id)?.expect("row exists"), true))
     }
 
-    /// Inserts texts at the top keeping their order (texts[0] ends up first).
+    /// Inserts texts at the top keeping their order (texts[0] ends up first; a text that
+    /// is already pinned goes to the top of the pinned items instead).
     pub fn add_many_at_top(&self, texts: &[String]) -> rusqlite::Result<Vec<Item>> {
         // All or nothing, so a failure never leaves half of a multi-item add.
         let tx = self.conn.unchecked_transaction()?;
@@ -191,7 +210,7 @@ impl Store {
         let q = query.trim();
         if q.is_empty() {
             let mut stmt = self.conn.prepare(&format!(
-                "SELECT {SELECT_COLS} FROM items ORDER BY sort_key DESC LIMIT ?1 OFFSET ?2"
+                "SELECT {SELECT_COLS} FROM items ORDER BY {DISPLAY_ORDER} LIMIT ?1 OFFSET ?2"
             ))?;
             let rows = stmt.query_map(params![limit, offset], row_to_item)?;
             return rows.collect();
@@ -207,7 +226,7 @@ impl Store {
             .join(" AND ");
         let sql = format!(
             "SELECT {SELECT_COLS} FROM items WHERE kind = 'text' AND {cond}
-             ORDER BY sort_key DESC LIMIT ?1 OFFSET ?2"
+             ORDER BY {DISPLAY_ORDER} LIMIT ?1 OFFSET ?2"
         );
         let mut stmt = self.conn.prepare(&sql)?;
         let mut values: Vec<rusqlite::types::Value> = vec![limit.into(), offset.into()];
@@ -257,28 +276,56 @@ impl Store {
         Ok(paths)
     }
 
-    /// Moves `id` so it sits directly below `above_id` (or at the very top
-    /// when `above_id` is None), in display order (sort_key DESC).
+    /// Pins or unpins an item. Either way it goes to the top of the group it enters,
+    /// so an old item that is unpinned is not the next one `prune` removes.
+    /// Returns false when the item no longer exists.
+    pub fn set_pinned(&self, id: i64, pinned: bool) -> rusqlite::Result<bool> {
+        let key = self.top_key()? + 1.0;
+        self.conn.execute(
+            "UPDATE items SET pinned = ?1, sort_key = ?2 WHERE id = ?3 AND pinned != ?1",
+            params![pinned, key, id],
+        )?;
+        Ok(self.get(id)?.is_some())
+    }
+
+    /// Moves `id` so it sits directly below `above_id` (or at the top when `above_id`
+    /// is None), in display order. An item stays in its group (pinned or not): below an
+    /// item of the other group means the nearest end of its own.
     pub fn move_item(&self, id: i64, above_id: Option<i64>) -> rusqlite::Result<()> {
-        let key_of = |iid: i64| -> rusqlite::Result<Option<f64>> {
+        let key_of = |iid: i64| -> rusqlite::Result<Option<(f64, bool)>> {
             self.conn
-                .query_row("SELECT sort_key FROM items WHERE id = ?1", [iid], |r| {
-                    r.get(0)
+                .query_row("SELECT sort_key, pinned FROM items WHERE id = ?1", [iid], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
                 })
                 .optional()
+        };
+        let Some((_, pinned)) = key_of(id)? else {
+            return Ok(());
         };
         let new_key = match above_id {
             None => self.top_key()? + 1.0,
             Some(above) => {
-                let Some(above_key) = key_of(above)? else {
+                let Some((above_key, above_pinned)) = key_of(above)? else {
                     return Ok(());
                 };
+                if above_pinned != pinned {
+                    let new_key: f64 = if pinned {
+                        self.conn.query_row(
+                            "SELECT MIN(sort_key) - 1 FROM items WHERE pinned = 1",
+                            [],
+                            |r| r.get(0),
+                        )?
+                    } else {
+                        self.top_key()? + 1.0
+                    };
+                    return self.set_sort_key(id, new_key);
+                }
                 let below_key: Option<f64> = self
                     .conn
                     .query_row(
-                        "SELECT sort_key FROM items WHERE sort_key < ?1 AND id != ?2
+                        "SELECT sort_key FROM items WHERE sort_key < ?1 AND id != ?2 AND pinned = ?3
                          ORDER BY sort_key DESC LIMIT 1",
-                        params![above_key, id],
+                        params![above_key, id, pinned],
                         |r| r.get(0),
                     )
                     .optional()?;
@@ -292,9 +339,13 @@ impl Store {
                 }
             }
         };
+        self.set_sort_key(id, new_key)
+    }
+
+    fn set_sort_key(&self, id: i64, key: f64) -> rusqlite::Result<()> {
         self.conn.execute(
             "UPDATE items SET sort_key = ?1 WHERE id = ?2",
-            params![new_key, id],
+            params![key, id],
         )?;
         Ok(())
     }
@@ -317,10 +368,12 @@ impl Store {
         tx.commit()
     }
 
-    /// Keeps the newest `max_items` rows; returns image paths of removed rows.
+    /// Keeps the newest `max_items` rows and every pinned one, which do not count toward
+    /// the limit; returns image paths of removed rows.
     pub fn prune(&self, max_items: i64) -> rusqlite::Result<Vec<String>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, image_path FROM items ORDER BY sort_key DESC LIMIT -1 OFFSET ?1",
+            "SELECT id, image_path FROM items WHERE pinned = 0
+             ORDER BY sort_key DESC LIMIT -1 OFFSET ?1",
         )?;
         let rows: Vec<(i64, Option<String>)> = stmt
             .query_map([max_items], |r| Ok((r.get(0)?, r.get(1)?)))?
@@ -506,6 +559,133 @@ mod tests {
         // Assert
         assert_eq!(removed, vec!["/img/1.png".to_string()]);
         assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["c", "b"]);
+    }
+
+    #[test]
+    fn prune_neither_counts_nor_removes_pinned_items() {
+        // Arrange: a pinned text and a pinned image, older than everything else
+        let s = Store::open_in_memory().unwrap();
+        let text = add_text(&s, "pinned");
+        let image = s
+            .add(NewContent::Image { path: "/img/p.png", hash: "hp", width: 1, height: 1 }, None)
+            .unwrap()
+            .0;
+        s.set_pinned(image.id, true).unwrap();
+        s.set_pinned(text.id, true).unwrap();
+        for t in ["a", "b", "c"] {
+            add_text(&s, t);
+        }
+        // Act
+        let removed = s.prune(2).unwrap();
+        // Assert
+        assert!(removed.is_empty());
+        assert!(s.image_path_in_use("/img/p.png").unwrap());
+        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["pinned", "", "c", "b"]);
+    }
+
+    #[test]
+    fn a_pin_survives_copying_again_editing_and_moving() {
+        // Arrange
+        let s = Store::open_in_memory().unwrap();
+        let a = add_text(&s, "a");
+        let b = add_text(&s, "b");
+        s.set_pinned(b.id, true).unwrap();
+        s.set_pinned(a.id, true).unwrap(); // a, b
+        add_text(&s, "new");
+        // Act
+        let (again, was_new) = s.add(NewContent::Text("b"), None).unwrap();
+        s.update_text(b.id, "b edited").unwrap();
+        s.move_item(a.id, None).unwrap();
+        // Assert
+        assert!(!was_new && again.pinned);
+        let list = s.list("", 10, 0).unwrap();
+        assert_eq!(texts(&list), vec!["a", "b edited", "new"]);
+        assert_eq!(list.iter().map(|i| i.pinned).collect::<Vec<_>>(), vec![true, true, false]);
+    }
+
+    #[test]
+    fn unpinned_item_goes_to_the_top_of_the_others() {
+        // Arrange
+        let s = Store::open_in_memory().unwrap();
+        let a = add_text(&s, "a");
+        s.set_pinned(a.id, true).unwrap();
+        add_text(&s, "b");
+        add_text(&s, "c");
+        // Act
+        s.set_pinned(a.id, false).unwrap();
+        // Assert
+        assert!(!s.set_pinned(9999, true).unwrap());
+        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["a", "c", "b"]);
+    }
+
+    #[test]
+    fn move_item_stays_in_its_group() {
+        // Arrange: display order p2, p1 (pinned), c, b, a
+        let s = Store::open_in_memory().unwrap();
+        let p1 = add_text(&s, "p1");
+        let p2 = add_text(&s, "p2");
+        let a = add_text(&s, "a");
+        add_text(&s, "b");
+        let c = add_text(&s, "c");
+        s.set_pinned(p1.id, true).unwrap();
+        s.set_pinned(p2.id, true).unwrap();
+        // Act: an unpinned item below the last pinned one, a pinned item below an unpinned one
+        s.move_item(a.id, Some(p1.id)).unwrap();
+        s.move_item(p2.id, Some(c.id)).unwrap();
+        // Assert
+        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["p1", "p2", "a", "c", "b"]);
+        // Act: within a group
+        s.move_item(a.id, Some(c.id)).unwrap();
+        s.move_item(p2.id, None).unwrap();
+        // Assert
+        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["p2", "p1", "c", "a", "b"]);
+    }
+
+    #[test]
+    fn search_lists_pinned_matches_first() {
+        // Arrange
+        let s = Store::open_in_memory().unwrap();
+        let old = add_text(&s, "note old");
+        add_text(&s, "note new");
+        s.set_pinned(old.id, true).unwrap();
+        add_text(&s, "note newest");
+        // Act
+        let found = s.list("note", 10, 0).unwrap();
+        // Assert
+        assert_eq!(texts(&found), vec!["note old", "note newest", "note new"]);
+    }
+
+    #[test]
+    fn a_database_without_the_pinned_column_is_upgraded() {
+        // Arrange: the schema of 0.12
+        let dir = std::env::temp_dir().join(format!("stashling-pin-{}", std::process::id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("history.sqlite3");
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "CREATE TABLE items (
+                     id INTEGER PRIMARY KEY AUTOINCREMENT, kind TEXT NOT NULL, text TEXT,
+                     image_path TEXT, width INTEGER, height INTEGER, hash TEXT NOT NULL,
+                     sort_key REAL NOT NULL, source_app TEXT, created_at INTEGER NOT NULL,
+                     updated_at INTEGER NOT NULL
+                 );
+                 INSERT INTO items (kind, text, hash, sort_key, created_at, updated_at)
+                 VALUES ('text', 'old', 'h1', 1, 1, 1), ('text', 'new', 'h2', 2, 2, 2);",
+            )
+            .unwrap();
+        // Act
+        let s = Store::open(&path).unwrap();
+        let items = s.list("", 10, 0).unwrap();
+        s.set_pinned(items[1].id, true).unwrap();
+        drop(s);
+        let reopened = Store::open(&path).unwrap().list("", 10, 0).unwrap();
+        // Assert
+        assert_eq!(texts(&items), vec!["new", "old"]);
+        assert!(items.iter().all(|i| !i.pinned));
+        assert_eq!(texts(&reopened), vec!["old", "new"]);
+        assert!(reopened[0].pinned);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

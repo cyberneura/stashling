@@ -14,6 +14,7 @@ Website: https://www.cyberneura.com/app/stashling
 
 - **Paste into the app you were using.** ⌥⌘V opens the history; ↵ or a click pastes the item, ⌘1–⌘9 paste the first
   nine. Copying something again moves it to the top instead of adding it twice.
+- **Pin what you reuse.** Pinned items stay at the top and are never removed to make room for new copies.
 - **Search with several words.** Only items that contain all the words stay.
 - **Fix the text before pasting.** The preview is an editor, with Unindent, Join lines and Smart join (AI).
 - **Actions on each item.** Run your own commands, split into lines, show as a QR code, translate, and type it key by
@@ -48,6 +49,10 @@ on its own.
 - Copying something that is already in the history moves it to the top instead of adding a duplicate.
 - Search (all space-separated terms must match), keyboard navigation and quick paste with ⌘1–⌘9.
 - Drag the handle on the left of an item to reorder the history.
+- Pin an item (📌 or ⌘P) to keep it above all others. Pinned items do not count toward `max_items` and are not removed
+  when the history is full. Copying the same content again or editing the text keeps the pin. You can reorder pinned
+  items among themselves, and deleting works on them as on any other item. The panel opens with the latest copy
+  selected, not a pinned item; ⌘1–⌘9 count from the top of the list, pinned items included.
 - Actions that appear in the bottom-right corner when you hover over an item:
 
 | Icon | Action | Sends data outside? |
@@ -58,6 +63,7 @@ on its own.
 | ▦ | Show the text as a 2D code (QR code) | No |
 | 文A | Translate (Japanese ↔ English by default) | **AI** |
 | 💬 | Chat about the text with Claude Code, Codex or fm (see below) | **AI** |
+| 📌 | Pin to the top, or unpin | No |
 | 🗑 | Delete | No |
 
   Every action that sends the text to an AI provider has a gold **AI** badge, so you do not send secrets by accident.
@@ -164,6 +170,7 @@ The chat window talks to an AI CLI on your Mac:
 | ⌘↵ | Copy only |
 | ⌘1 – ⌘9 | Paste the n-th item |
 | ⌘E | Move the cursor to the editor (Esc to go back) |
+| ⌘P | Pin to the top, or unpin |
 | ⌘⌫ | Delete |
 | Esc | Close |
 
@@ -200,7 +207,7 @@ revolver_next_hotkey: Command+B       # registered only while the revolver runs
 revolver_prev_hotkey: Command+Shift+B
 ocr_copy_enabled: false               # OCR copy (needs Screen Recording permission)
 ocr_copy_hotkey: Shift+Command+2
-max_items: 2000
+max_items: 2000                       # pinned items do not count
 type_delay_seconds: 3                 # countdown before typing (at least 1)
 type_interval_ms: 100                 # per character; raise it for slow VNC links
 

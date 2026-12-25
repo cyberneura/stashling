@@ -591,6 +591,25 @@ fn move_item(app: AppHandle, state: State<'_, AppState>, id: i64, above_id: Opti
     Ok(())
 }
 
+#[tauri::command]
+fn pin_item(app: AppHandle, state: State<'_, AppState>, id: i64, pinned: bool) -> CmdResult<()> {
+    {
+        let store = state.store.lock().unwrap();
+        if !store.set_pinned(id, pinned).map_err(err)? {
+            return Err("The item no longer exists".into());
+        }
+        if !pinned {
+            // The item counts toward the limit again.
+            let max = state.config.lock().unwrap().max_items.max(1);
+            if let Ok(removed) = store.prune(max) {
+                remove_unused_images(&store, removed);
+            }
+        }
+    }
+    let _ = app.emit(EVENT_HISTORY_CHANGED, ());
+    Ok(())
+}
+
 fn add_texts(app: &AppHandle, state: &AppState, texts: &[String]) -> CmdResult<Vec<Item>> {
     let items = state
         .store
@@ -609,8 +628,16 @@ fn add_text(app: AppHandle, state: State<'_, AppState>, text: String) -> CmdResu
         .ok_or_else(|| "nothing added".into())
 }
 
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct SplitResult {
+    count: usize,
+    /// The part that came first in the text, for the panel to select.
+    first_id: i64,
+}
+
 #[tauri::command]
-fn split_item(app: AppHandle, state: State<'_, AppState>, id: i64, mode: String) -> CmdResult<usize> {
+fn split_item(app: AppHandle, state: State<'_, AppState>, id: i64, mode: String) -> CmdResult<SplitResult> {
     let text = load_text(&state, id)?;
     let parts = match mode.as_str() {
         "paragraphs" => text_tools::split_paragraphs(&text),
@@ -619,7 +646,11 @@ fn split_item(app: AppHandle, state: State<'_, AppState>, id: i64, mode: String)
     if parts.len() < 2 {
         return Err("Nothing to split".into());
     }
-    Ok(add_texts(&app, &state, &parts)?.len())
+    let items = add_texts(&app, &state, &parts)?;
+    Ok(SplitResult {
+        count: items.len(),
+        first_id: items.first().ok_or("Nothing to split")?.id,
+    })
 }
 
 /// Config with `config_override_command` applied, cached after the first load.
@@ -1944,6 +1975,7 @@ fn main() -> std::process::ExitCode {
             delete_item,
             update_item_text,
             move_item,
+            pin_item,
             add_text,
             split_item,
             reflow_text,

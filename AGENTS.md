@@ -22,7 +22,7 @@ src/                      Frontend (one index.html, routed by hash)
   lib/api.ts              invoke wrappers and types
 src-tauri/src/
   main.rs                 State, Tauri commands, tray, hotkeys, window control, clipboard watcher thread
-  store.rs                SQLite persistence (items / kv). Ordered by sort_key (REAL), descending
+  store.rs                SQLite persistence (items / kv). Pinned items first, then sort_key (REAL), descending
   pasteboard.rs           NSPasteboard read/write, sending ⌘V (CGEvent), Accessibility check
   pasteboard_win.rs       Windows version of the above (same functions). Reads/writes with arboard, sends Ctrl+V with SendInput, remembers and restores the foreground window
   panel.rs                Swaps the main window for a nonactivating NSPanel (same technique as flintkey)
@@ -70,6 +70,8 @@ skills/stashling/         Agent skill (linked from ~/.claude/skills/stashling)
 - Results of split and translate are added at the top as new items, and the original item is kept. Join (Join lines /
   Smart join) and Unindent rewrite the selection (or the whole text if nothing is selected) in place from the toolbar
   above the editor. They replace it with `execCommand('insertText')`, so ⌘Z undoes them
+- Pinned items (`items.pinned`) form their own group above the others: moving stays within the group and `prune` skips
+  them. Results that the panel should show are selected by id (`reveal`), not as row 0, which may be a pinned item
 - 2D codes (QR) are generated as SVG with the Rust `qrcode` crate and shown in a dialog inside the panel
 - Text is edited directly in the preview area (textarea) on the right of the panel and saved 400ms after input, and
   before switching items or running an action.
