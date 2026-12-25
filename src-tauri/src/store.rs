@@ -16,6 +16,8 @@ pub struct Item {
     pub source_app: Option<String>,
     pub created_at: i64,
     pub updated_at: i64,
+    /// When the content was last copied or added. Unlike `updated_at`, editing does not move it.
+    pub copied_at: i64,
     pub pinned: bool,
 }
 
@@ -46,7 +48,7 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
 }
 
 const SELECT_COLS: &str =
-    "id, kind, text, image_path, width, height, source_app, created_at, updated_at, pinned";
+    "id, kind, text, image_path, width, height, source_app, created_at, updated_at, copied_at, pinned";
 
 /// Display order: pinned items first, each group newest first.
 const DISPLAY_ORDER: &str = "pinned DESC, sort_key DESC";
@@ -62,7 +64,8 @@ fn row_to_item(row: &Row) -> rusqlite::Result<Item> {
         source_app: row.get(6)?,
         created_at: row.get(7)?,
         updated_at: row.get(8)?,
-        pinned: row.get(9)?,
+        copied_at: row.get(9)?,
+        pinned: row.get(10)?,
     })
 }
 
@@ -110,14 +113,26 @@ impl Store {
                  value TEXT NOT NULL
              );",
         )?;
-        // Databases made before pinning existed have no such column.
-        let has_pinned: bool = conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name = 'pinned')",
-            [],
-            |r| r.get(0),
-        )?;
-        if !has_pinned {
+        // Databases made by older versions lack the columns added since.
+        let has_column = |name: &str| -> rusqlite::Result<bool> {
+            conn.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('items') WHERE name = ?1)",
+                [name],
+                |r| r.get(0),
+            )
+        };
+        if !has_column("pinned")? {
             conn.execute_batch("ALTER TABLE items ADD COLUMN pinned INTEGER NOT NULL DEFAULT 0")?;
+        }
+        if !has_column("copied_at")? {
+            // Older versions did not tell a copy from an edit, so the later of the two is
+            // used. One transaction, or a crash in between would leave the items at 0.
+            conn.execute_batch(
+                "BEGIN;
+                 ALTER TABLE items ADD COLUMN copied_at INTEGER NOT NULL DEFAULT 0;
+                 UPDATE items SET copied_at = updated_at;
+                 COMMIT;",
+            )?;
         }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS items_display ON items(pinned, sort_key)",
@@ -178,14 +193,14 @@ impl Store {
             .optional()?;
         if let Some(id) = existing {
             self.conn.execute(
-                "UPDATE items SET sort_key = ?1, updated_at = ?2 WHERE id = ?3",
+                "UPDATE items SET sort_key = ?1, updated_at = ?2, copied_at = ?2 WHERE id = ?3",
                 params![key, now, id],
             )?;
             return Ok((self.get(id)?.expect("row exists"), false));
         }
         self.conn.execute(
-            "INSERT INTO items (kind, text, image_path, width, height, hash, sort_key, source_app, created_at, updated_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+            "INSERT INTO items (kind, text, image_path, width, height, hash, sort_key, source_app, created_at, updated_at, copied_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9)",
             params![kind, text, image_path, width, height, hash, key, source_app, now],
         )?;
         let id = self.conn.last_insert_rowid();
@@ -656,7 +671,7 @@ mod tests {
     }
 
     #[test]
-    fn a_database_without_the_pinned_column_is_upgraded() {
+    fn a_database_of_an_older_version_is_upgraded() {
         // Arrange: the schema of 0.12
         let dir = std::env::temp_dir().join(format!("stashling-pin-{}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
@@ -671,7 +686,7 @@ mod tests {
                      updated_at INTEGER NOT NULL
                  );
                  INSERT INTO items (kind, text, hash, sort_key, created_at, updated_at)
-                 VALUES ('text', 'old', 'h1', 1, 1, 1), ('text', 'new', 'h2', 2, 2, 2);",
+                 VALUES ('text', 'old', 'h1', 1, 1, 5), ('text', 'new', 'h2', 2, 2, 9);",
             )
             .unwrap();
         // Act
@@ -683,6 +698,7 @@ mod tests {
         // Assert
         assert_eq!(texts(&items), vec!["new", "old"]);
         assert!(items.iter().all(|i| !i.pinned));
+        assert_eq!(items.iter().map(|i| i.copied_at).collect::<Vec<_>>(), vec![9, 5]);
         assert_eq!(texts(&reopened), vec!["old", "new"]);
         assert!(reopened[0].pinned);
         std::fs::remove_dir_all(&dir).unwrap();

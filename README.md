@@ -52,7 +52,7 @@ on its own.
 - Pin an item (📌 or ⌘P) to keep it above all others. Pinned items do not count toward `max_items` and are not removed
   when the history is full. Copying the same content again or editing the text keeps the pin. You can reorder pinned
   items among themselves, and deleting works on them as on any other item. The panel opens with the latest copy
-  selected, not a pinned item; ⌘1–⌘9 count from the top of the list, pinned items included.
+  selected, not the first pinned item; ⌘1–⌘9 count from the top of the list, pinned items included.
 - Actions that appear in the bottom-right corner when you hover over an item:
 
 | Icon | Action | Sends data outside? |

@@ -11,6 +11,8 @@ export type Item = {
   sourceApp: string | null;
   createdAt: number;
   updatedAt: number;
+  /** Last copied or added; editing does not move it. */
+  copiedAt: number;
   pinned: boolean;
 };
 
