@@ -16,6 +16,8 @@ export type Item = {
   pinned: boolean;
 };
 
+/** `id`: bundle identifier on macOS, executable file name on Windows. */
+export type AppName = { name: string; id?: string | null };
 export type UserCommand = { name: string; command: string };
 export type CommandOutput = { stdout: string; stderr: string; code: number | null };
 export type PasteOutcome = { pasted: boolean; notice: string | null };
@@ -28,6 +30,7 @@ export type SettingsForm = {
   maxItems: number;
   /** 0: forever. */
   keepDays: number;
+  ignoredApps: AppName[];
   ocrCopyEnabled: boolean;
   ocrCopyHotkey: string;
   typeDelaySeconds: number;
@@ -93,6 +96,9 @@ export const api = {
   revolverStep: (forward: boolean) => invoke<void>('revolver_step_command', { forward }),
   stopRevolver: () => invoke<void>('stop_revolver'),
   revolverStatus: () => invoke<string | null>('revolver_status'),
+  recordingPaused: () => invoke<boolean>('recording_paused'),
+  recordingSetPaused: (paused: boolean) => invoke<void>('recording_set_paused', { paused }),
+  sourceApps: () => invoke<AppName[]>('source_apps'),
   openBuffer: () => invoke<void>('open_buffer'),
   closePanel: () => invoke<void>('close_panel'),
   bufferGet: () => invoke<BufferState>('buffer_get'),

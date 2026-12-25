@@ -23,8 +23,8 @@ Website: https://www.cyberneura.com/app/stashling
   copy button per entry. The `stashling` command line tool opens them too.
 - **Chat about an item** with Claude Code, Codex or fm, using the CLI already on your Mac.
 - **Clear the history** of the last 15 minutes, the last 24 hours or all of it, or let old items expire.
-- **Private copies stay out.** Copies that password managers mark as private are not recorded, and the history stays
-  on your computer.
+- **Private copies stay out.** Copies that password managers mark as private are not recorded, you can pause recording
+  and leave out whole apps, and the history stays on your computer.
 - **Updates from the menu.** **Check for Updates…** in the menu bar icon's menu installs a new version and restarts.
 
 ## Install
@@ -55,6 +55,14 @@ on its own.
   every hour). Both go by when an item was last copied or added; editing or pasting it does not count. Pinned items
   are kept, and so are the copy buffer, the clipboard itself and the entries of an open Revolver or Palette window.
   Image files are deleted with their items, and deleted text is overwritten in the database file.
+- **Pause Recording** in the menu bar: nothing you copy is recorded, neither in the history nor in the copy buffer,
+  until you turn it off there or click **Paused · Resume** in the panel. It stays paused after a restart, and what you
+  copied meanwhile does not show up later.
+- **Apps not recorded** (Settings → Privacy, `ignored_apps`): copies made while one of these apps is in front are not
+  recorded. Pick an app from the history or type its name. The app is the one in front when Stashling notices the
+  copy, usually within 0.35 seconds, so a copy followed at once by a switch to another app is taken for that app's.
+  A copy from an app that cannot be identified is recorded.
+- What you ask Stashling itself to add (split, translate, OCR copy, `stashling add`) is recorded in both cases.
 - Drag the handle on the left of an item to reorder the history.
 - Pin an item (📌 or ⌘P) to keep it above all others. Pinned items do not count toward `max_items` and are not removed
   when the history is full. Copying the same content again or editing the text keeps the pin. You can reorder pinned
@@ -201,8 +209,8 @@ the first time you use it; restart Stashling after allowing it.
 ## Configuration
 
 Open **Settings…** (⌘,) from the menu bar. The Settings window edits `~/.config/stashling/config.yaml` (created on
-first launch) and keeps your comments: only the lines of the values you changed are rewritten (the `commands` list
-is written anew when you change it; comments after its last entry are kept). Launch at Login is
+first launch) and keeps your comments: only the lines of the values you changed are rewritten (the `commands`
+and `ignored_apps` lists are written anew when you change them; comments after its last entry are kept). Launch at Login is
 there too. **About Stashling** in the menu bar opens its About pane.
 
 The API key and `config_override_command` are not shown in the window; set them in the file. After editing the file
@@ -215,6 +223,9 @@ revolver_prev_hotkey: Command+Shift+B
 ocr_copy_enabled: false               # OCR copy (needs Screen Recording permission)
 ocr_copy_hotkey: Shift+Command+2
 max_items: 2000                       # pinned items do not count
+ignored_apps:                         # their copies are not recorded; [] for none
+  - name: Terminal
+    id: com.apple.Terminal            # optional; the executable's file name on Windows
 keep_days: 0                          # delete items last copied more days ago; 0 = keep them
 type_delay_seconds: 3                 # countdown before typing (at least 1)
 type_interval_ms: 100                 # per character; raise it for slow VNC links

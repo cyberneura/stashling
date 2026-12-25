@@ -3,7 +3,7 @@
   import { onMount, untrack } from 'svelte';
   import { listen } from '@tauri-apps/api/event';
   import { getCurrentWindow } from '@tauri-apps/api/window';
-  import { api, errorText, type AboutInfo, type ClearRange, type SettingsForm, type SettingsPage } from '../api';
+  import { api, errorText, type AboutInfo, type AppName, type ClearRange, type SettingsForm, type SettingsPage } from '../api';
   import { builtLine } from '../built';
   import HotkeyInput from './HotkeyInput.svelte';
   import appIcon from '../../../src-tauri/icons/128x128.png';
@@ -17,6 +17,7 @@
   const MAC_ONLY = ['ocr', 'commands', 'permissions'];
   const allPanes = [
     { value: 'general', label: 'General', icon: 'bi-gear' },
+    { value: 'privacy', label: 'Privacy', icon: 'bi-eye-slash' },
     { value: 'ocr', label: 'OCR Copy', icon: 'bi-textarea-t' },
     { value: 'type', label: 'Type & Revolver', icon: 'bi-keyboard' },
     { value: 'ai', label: 'AI', icon: 'bi-stars' },
@@ -36,6 +37,8 @@
   let about = $state<AboutInfo | null>(null);
   let message = $state<{ text: string; error: boolean } | null>(null);
   let saving = $state(false);
+  let historyApps = $state<AppName[]>([]);
+  let typedApp = $state('');
   let clearRange = $state<ClearRange>('minutes15');
 
   const clone = (f: SettingsForm): SettingsForm => JSON.parse(JSON.stringify(f));
@@ -47,6 +50,7 @@
   }
 
   async function refresh() {
+    api.sourceApps().then((apps) => (historyApps = apps), () => {});
     try {
       const next = await api.settingsLoad();
       // Unsaved edits stay; only what the OS owns is brought up to date.
@@ -99,6 +103,21 @@
     } catch (e) {
       message = { text: `Could not change Launch at Login: ${errorText(e)}`, error: true };
     }
+  }
+
+  const sameText = (a: string, b: string) => a.trim().toLowerCase() === b.trim().toLowerCase();
+  /** The entry for `app` in the list; as in `source_app.rs`, one with an id goes by it. */
+  const isListed = (list: AppName[], app: AppName) =>
+    list.some((i) => (i.id?.trim() ? sameText(i.id, app.id ?? '') : sameText(i.name, app.name) || sameText(i.name, app.id ?? '')));
+  const pickableApps = $derived(form ? historyApps.filter((a) => !isListed(form!.ignoredApps, a)) : []);
+
+  function ignoreApp(app: AppName) {
+    if (form && app.name.trim() && !isListed(form.ignoredApps, app)) form.ignoredApps.push(app);
+  }
+
+  function ignoreTypedApp() {
+    ignoreApp({ name: typedApp.trim() });
+    typedApp = '';
   }
 
   function addCommand() {
@@ -230,6 +249,63 @@
             <span class="hint selectable font-mono">{page.configPath}</span>
             <span class="hint">After editing the file by hand, press Reload to apply it.</span>
           </div>
+        {:else if pane === 'privacy'}
+          <h2>Apps not recorded</h2>
+          <p class="intro">
+            Text and images copied while one of these apps is in front are kept out of the history and the copy buffer.
+          </p>
+          <div class="mb-3 flex max-w-md flex-col gap-1">
+            {#each form.ignoredApps as app, i (i)}
+              <div class="flex items-center gap-2 rounded-md bg-zinc-800 px-2.5 py-1">
+                <span class="text-zinc-100">{app.name}</span>
+                {#if app.id}<span class="min-w-0 truncate font-mono text-[11px] text-zinc-500">{app.id}</span>{/if}
+                <button class="icon ml-auto hover:text-red-400!" aria-label={`Record ${app.name} again`} onclick={() => form?.ignoredApps.splice(i, 1)}>
+                  <i class="bi bi-trash"></i>
+                </button>
+              </div>
+            {:else}
+              <p class="hint">None.</p>
+            {/each}
+          </div>
+          <div class="field">
+            <span class="label">Add from the history</span>
+            <select
+              class="input w-64"
+              aria-label="Add an app from the history"
+              disabled={pickableApps.length === 0}
+              onchange={(e) => {
+                const app = pickableApps[e.currentTarget.selectedIndex - 1];
+                e.currentTarget.selectedIndex = 0;
+                if (app) ignoreApp({ ...app });
+              }}
+            >
+              <option>Choose an app…</option>
+              {#each pickableApps as app (`${app.name}\n${app.id ?? ''}`)}
+                <option>{app.name}{app.id ? ` (${app.id})` : ''}</option>
+              {/each}
+            </select>
+          </div>
+          <div class="field">
+            <label class="label" for="ignored-app-name">Add by name</label>
+            <input
+              id="ignored-app-name"
+              class="input w-64"
+              placeholder={isWindows ? 'KeePass or KeePass.exe' : 'Terminal or com.apple.Terminal'}
+              bind:value={typedApp}
+              onkeydown={(e) => {
+                if (e.key === 'Enter' && !e.isComposing) ignoreTypedApp();
+              }}
+            />
+            <button class="btn" disabled={!typedApp.trim()} onclick={ignoreTypedApp}>Add</button>
+            <span class="hint">
+              {isWindows ? 'The name of the program file.' : "The app's name in the menu bar, or its bundle identifier."}
+            </span>
+          </div>
+          <p class="hint mt-4">
+            Stashling notices a copy about a third of a second later at most and takes the app that is in front then. If
+            you switch to another app right after copying, the copy counts as made there and is recorded. So is a copy
+            from an app that cannot be identified. Items already in the history stay. To stop recording altogether, choose Pause Recording in the {trayName} icon's menu.
+          </p>
         {:else if pane === 'ocr'}
           <h2>OCR Copy</h2>
           <p class="intro">Select an area of the screen with the hotkey; the text in it is copied and added to the history.</p>

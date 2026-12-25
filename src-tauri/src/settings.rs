@@ -2,13 +2,14 @@
 //!
 //! The file is edited line by line: only the keys whose value changed are rewritten, so
 //! hand-written comments, blank lines and the keys the form does not cover (`api_key`,
-//! `config_override_command`, unknown keys) stay as they are. The `commands:` list is written
-//! anew when it changes; only comments after its last entry are kept. The result is parsed
+//! `config_override_command`, unknown keys) stay as they are. The `commands:` and `ignored_apps:`
+//! lists are written anew when they change; only comments after its last entry are kept. The result is parsed
 //! again: it must give exactly the form and leave every other key as it was; otherwise nothing
 //! is written (a layout this editor does not understand, such as a block scalar, is never
 //! corrupted).
 
 use crate::config::{self, Config, UserCommand};
+use crate::source_app::IgnoredApp;
 use serde::{Deserialize, Serialize};
 use tauri_plugin_global_shortcut::Shortcut;
 
@@ -20,6 +21,7 @@ pub struct SettingsForm {
     pub hotkey: String,
     pub max_items: i64,
     pub keep_days: i64,
+    pub ignored_apps: Vec<IgnoredApp>,
     pub ocr_copy_enabled: bool,
     pub ocr_copy_hotkey: String,
     pub type_delay_seconds: u64,
@@ -40,6 +42,7 @@ impl SettingsForm {
             hotkey: c.hotkey.clone(),
             max_items: c.max_items,
             keep_days: c.keep_days.max(0),
+            ignored_apps: c.ignored_apps.clone(),
             ocr_copy_enabled: c.ocr_copy_enabled,
             ocr_copy_hotkey: c.ocr_copy_hotkey.clone(),
             type_delay_seconds: c.type_delay_seconds,
@@ -96,6 +99,9 @@ impl SettingsForm {
         }
         if !PROVIDERS.contains(&self.ai_provider.as_str()) {
             out.push(format!("Unknown AI provider \"{}\"", self.ai_provider));
+        }
+        if self.ignored_apps.iter().any(|a| a.name.trim().is_empty()) {
+            out.push("An app whose copies are not recorded needs a name".into());
         }
         for (i, c) in self.commands.iter().enumerate() {
             if c.name.trim().is_empty() || c.command.trim().is_empty() {
@@ -157,7 +163,10 @@ pub fn apply(source: &str, form: &SettingsForm) -> Result<String, String> {
         }
     }
     if old.commands != form.commands {
-        set_commands(&mut lines, &form.commands);
+        set_list(&mut lines, "commands", &form.commands);
+    }
+    if old.ignored_apps != form.ignored_apps {
+        set_list(&mut lines, "ignored_apps", &form.ignored_apps);
     }
 
     let mut out = lines.join("\n");
@@ -184,6 +193,7 @@ fn untouched(text: &str) -> Option<serde_yaml::Value> {
         "hotkey",
         "max_items",
         "keep_days",
+        "ignored_apps",
         "ocr_copy_enabled",
         "ocr_copy_hotkey",
         "type_delay_seconds",
@@ -328,20 +338,20 @@ fn set_nested(lines: &mut Vec<String>, parent: &str, key: &str, value: Option<&s
     }
 }
 
-/// Replaces the `commands:` block. The header's comment and the comment lines after the last
+/// Replaces the block of a top-level list. The header's comment and the comment lines after the last
 /// entry (commented-out examples) are kept; comments between entries are dropped with them.
-fn set_commands(lines: &mut Vec<String>, commands: &[UserCommand]) {
-    let found = block(lines, "commands");
+fn set_list<T: Serialize>(lines: &mut Vec<String>, key: &str, entries: &[T]) {
+    let found = block(lines, key);
     let header = |value: &str| match found {
-        Some((start, _)) => rewrite(&lines[start], "commands:", value),
-        None => format!("commands: {value}"),
+        Some((start, _)) => rewrite(&lines[start], &format!("{key}:"), value),
+        None => format!("{key}: {value}").trim_end().to_string(),
     };
     let mut new = Vec::new();
-    if commands.is_empty() {
+    if entries.is_empty() {
         new.push(header("[]"));
     } else {
         new.push(header(""));
-        let body = serde_yaml::to_string(commands).unwrap_or_default();
+        let body = serde_yaml::to_string(entries).unwrap_or_default();
         new.extend(body.lines().map(|l| format!("  {l}")));
     }
     match found {
@@ -462,6 +472,36 @@ mod tests {
         assert!(out.starts_with("commands:\n  - name: Copy\n"), "{out}");
         assert!(out.ends_with("\n  # - name: Open URL\n\n# AI features\nmax_items: 5\n"), "{out}");
         assert_eq!(form_of(&out).commands, form.commands);
+    }
+
+    #[test]
+    fn ignored_apps_are_written_and_removed_without_touching_the_rest() {
+        // Arrange
+        let mut form = form_of(DEFAULT_CONFIG);
+        form.ignored_apps = vec![
+            IgnoredApp { name: "Terminal".into(), id: Some("com.apple.Terminal".into()) },
+            IgnoredApp { name: "yes".into(), id: None },
+        ];
+        // Act
+        let out = apply(DEFAULT_CONFIG, &form).unwrap();
+        let old_file = "hotkey: Alt+Command+V # mine\n";
+        let added_to_old_file = apply(old_file, &{
+            let mut f = form_of(old_file);
+            f.ignored_apps = form.ignored_apps[..1].to_vec();
+            f
+        });
+        form.ignored_apps.clear();
+        let back = apply(&out, &form).unwrap();
+        // Assert
+        assert!(
+            out.contains("\nignored_apps:\n  - name: Terminal\n    id: com.apple.Terminal\n  - name: yes\n\n# Commands"),
+            "{out}"
+        );
+        assert_eq!(back, DEFAULT_CONFIG);
+        assert_eq!(
+            added_to_old_file.unwrap(),
+            "hotkey: Alt+Command+V # mine\nignored_apps:\n  - name: Terminal\n    id: com.apple.Terminal\n"
+        );
     }
 
     #[test]

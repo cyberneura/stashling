@@ -20,6 +20,7 @@
   let output = $state<CommandOutput | null>(null);
   let revolver = $state<string | null>(null);
   let bufferOn = $state(false);
+  let paused = $state(false);
   let hotkey = $state('');
   let drag = $state<{ id: number; target: number } | null>(null);
   /** Checked item ids. Bulk actions use them in list order. */
@@ -230,7 +231,13 @@
   }
 
   async function refreshStatus() {
-    const [buf, rev, info] = await Promise.all([api.bufferGet(), api.revolverStatus(), api.appInfo()]);
+    const [buf, rev, info, isPaused] = await Promise.all([
+      api.bufferGet(),
+      api.revolverStatus(),
+      api.appInfo(),
+      api.recordingPaused(),
+    ]);
+    paused = isPaused;
     bufferOn = buf.enabled;
     revolver = rev;
     hotkey = info.hotkey;
@@ -264,6 +271,7 @@
         searchEl?.focus();
       }),
       listen('buffer-changed', () => api.bufferGet().then((b) => (bufferOn = b.enabled))),
+      listen<boolean>('paused-changed', (e) => (paused = e.payload)),
       listen<string | null>('revolver-changed', (e) => (revolver = e.payload)),
       listen<string>('notice', (e) => showNotice(e.payload, true)),
       getCurrentWindow().onFocusChanged(async ({ payload: focused }) => {
@@ -671,6 +679,15 @@
       spellcheck="false"
       autocomplete="off"
     />
+    {#if paused}
+      <button
+        class="flex items-center gap-1 rounded-md bg-red-700 px-2 py-1 text-xs whitespace-nowrap text-white hover:bg-red-600"
+        use:tooltip={"Copies are not recorded. Click to resume."} aria-label="Recording is paused. Click to resume."
+        onclick={() => api.recordingSetPaused(false).catch((e) => showNotice(errorText(e), true))}
+      >
+        <i class="bi bi-pause-fill"></i>Paused · Resume
+      </button>
+    {/if}
     {#if revolver}
       <button
         class="flex items-center gap-1 rounded-md bg-amber-600/80 px-2 py-1 text-xs hover:bg-amber-500"
@@ -850,7 +867,7 @@
         </div>
       {:else}
         <div class="p-6 text-center text-sm text-zinc-500">
-          {query ? 'No matches' : 'Copy something and it shows up here.'}
+          {query ? 'No matches' : paused ? 'Recording is paused.' : 'Copy something and it shows up here.'}
         </div>
       {/each}
       {#if drag && drag.target === items.length}

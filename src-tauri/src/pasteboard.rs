@@ -4,6 +4,7 @@ use objc2::rc::autoreleasepool;
 use objc2::runtime::{AnyObject, Bool};
 use objc2::{class, msg_send};
 use objc2_foundation::{NSData, NSString};
+use crate::source_app::SourceApp;
 use std::ffi::{c_char, c_void, CStr};
 
 const TYPE_STRING: &str = "public.utf8-plain-text";
@@ -174,8 +175,8 @@ pub fn write(content: &Content) -> Result<isize, String> {
     })
 }
 
-/// Name of the frontmost app (the copy source when called right after a change).
-pub fn frontmost_app_name() -> Option<String> {
+/// The frontmost app (the copy source when called right after a change).
+pub fn frontmost_app() -> Option<SourceApp> {
     autoreleasepool(|_| unsafe {
         let ws: *mut AnyObject = msg_send![class!(NSWorkspace), sharedWorkspace];
         let app: *mut AnyObject = msg_send![ws, frontmostApplication];
@@ -183,7 +184,12 @@ pub fn frontmost_app_name() -> Option<String> {
             return None;
         }
         let name: *mut AnyObject = msg_send![app, localizedName];
-        ns_to_string(name)
+        let id: *mut AnyObject = msg_send![app, bundleIdentifier];
+        let id = ns_to_string(id);
+        Some(SourceApp {
+            name: ns_to_string(name).or_else(|| id.clone())?,
+            id,
+        })
     })
 }
 

@@ -4,6 +4,7 @@
 //! over the file. It is run lazily, only when an AI feature first needs a key, so
 //! that starting the app never triggers a 1Password prompt.
 
+use crate::source_app::IgnoredApp;
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 use std::path::{Path, PathBuf};
@@ -33,6 +34,12 @@ max_items: 2000
 
 # Items last copied more than this many days ago are deleted. 0 = keep them.
 keep_days: 0
+
+# Copies made while one of these apps is in front are not recorded. Settings > Privacy adds
+# the app's id; a name alone (or the id as the name) works too. Example:
+#   ignored_apps:
+#     - name: Terminal
+ignored_apps: []
 
 # Commands offered from the "Run command" action. The item text is passed as $1.
 # If the command does not contain $1, ` "$1"` is appended.
@@ -81,6 +88,7 @@ pub struct Config {
     pub max_items: i64,
     /// 0 or less: keep them.
     pub keep_days: i64,
+    pub ignored_apps: Vec<IgnoredApp>,
     pub type_delay_seconds: u64,
     pub type_interval_ms: u64,
     pub commands: Vec<UserCommand>,
@@ -123,6 +131,7 @@ impl Default for Config {
             ocr_copy_hotkey: default_hotkey("Shift+Command+2"),
             max_items: 2000,
             keep_days: 0,
+            ignored_apps: Vec::new(),
             type_delay_seconds: 3,
             type_interval_ms: 100,
             commands: Vec::new(),

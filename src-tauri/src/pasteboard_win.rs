@@ -1,6 +1,7 @@
 //! Windows clipboard access (read, write, sequence number) and paste simulation.
 //! The counterpart of `pasteboard.rs`, with the same functions.
 
+use crate::source_app::SourceApp;
 use std::borrow::Cow;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
@@ -162,8 +163,8 @@ fn foreground() -> (*mut c_void, i32) {
     }
 }
 
-/// Name of the frontmost app (the copy source when called right after a change).
-pub fn frontmost_app_name() -> Option<String> {
+/// The frontmost app (the copy source when called right after a change).
+pub fn frontmost_app() -> Option<SourceApp> {
     let (_, pid) = foreground();
     if pid <= 0 {
         return None;
@@ -184,7 +185,10 @@ pub fn frontmost_app_name() -> Option<String> {
         return None;
     }
     let path = std::path::PathBuf::from(String::from_utf16_lossy(&path[..len as usize]));
-    path.file_stem().map(|name| name.to_string_lossy().into_owned())
+    Some(SourceApp {
+        name: path.file_stem()?.to_string_lossy().into_owned(),
+        id: path.file_name().map(|name| name.to_string_lossy().into_owned()),
+    })
 }
 
 /// Process id of the frontmost app, or -1.

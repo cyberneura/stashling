@@ -1,3 +1,4 @@
+use crate::source_app::SourceApp;
 use rusqlite::{params, Connection, OptionalExtension, Row};
 use serde::Serialize;
 use sha2::{Digest, Sha256};
@@ -136,6 +137,9 @@ impl Store {
                  COMMIT;",
             )?;
         }
+        if !has_column("source_app_id")? {
+            conn.execute_batch("ALTER TABLE items ADD COLUMN source_app_id TEXT")?;
+        }
         conn.execute_batch(
             "CREATE INDEX IF NOT EXISTS items_display ON items(pinned, sort_key)",
         )?;
@@ -165,7 +169,7 @@ impl Store {
     pub fn add(
         &self,
         content: NewContent,
-        source_app: Option<&str>,
+        source_app: Option<&SourceApp>,
     ) -> rusqlite::Result<(Item, bool)> {
         let (kind, text, image_path, width, height, hash) = match content {
             NewContent::Text(t) => ("text", Some(t), None, None, None, sha256_hex(t.as_bytes())),
@@ -194,16 +198,36 @@ impl Store {
             )
             .optional()?;
         if let Some(id) = existing {
+            // The source shown stays that of the first copy; only a missing id is filled in.
             self.conn.execute(
-                "UPDATE items SET sort_key = ?1, updated_at = ?2, copied_at = ?2 WHERE id = ?3",
-                params![key, now, id],
+                "UPDATE items SET sort_key = ?1, updated_at = ?2, copied_at = ?2,
+                     source_app_id = CASE WHEN source_app = ?4 THEN COALESCE(source_app_id, ?5) ELSE source_app_id END
+                 WHERE id = ?3",
+                params![
+                    key,
+                    now,
+                    id,
+                    source_app.map(|a| &a.name),
+                    source_app.and_then(|a| a.id.as_ref())
+                ],
             )?;
             return Ok((self.get(id)?.expect("row exists"), false));
         }
         self.conn.execute(
-            "INSERT INTO items (kind, text, image_path, width, height, hash, sort_key, source_app, created_at, updated_at, copied_at)
-             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9, ?9)",
-            params![kind, text, image_path, width, height, hash, key, source_app, now],
+            "INSERT INTO items (kind, text, image_path, width, height, hash, sort_key, source_app, source_app_id, created_at, updated_at, copied_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?10, ?10)",
+            params![
+                kind,
+                text,
+                image_path,
+                width,
+                height,
+                hash,
+                key,
+                source_app.map(|a| &a.name),
+                source_app.and_then(|a| a.id.as_ref()),
+                now
+            ],
         )?;
         let id = self.conn.last_insert_rowid();
         Ok((self.get(id)?.expect("row exists"), true))
@@ -361,6 +385,26 @@ impl Store {
         if !matches!(busy, Ok(false)) {
             eprintln!("stashling: cannot empty the history log: {busy:?}");
         }
+    }
+
+    /// The apps the items came from, by name. Items recorded before ids were stored only
+    /// count when no other item gives the id of that name.
+    pub fn source_apps(&self) -> rusqlite::Result<Vec<SourceApp>> {
+        let mut stmt = self.conn.prepare(
+            "WITH apps AS (SELECT DISTINCT source_app AS name, source_app_id AS id FROM items
+                           WHERE source_app IS NOT NULL)
+             SELECT name, id FROM apps a
+             WHERE id IS NOT NULL
+                 OR NOT EXISTS (SELECT 1 FROM apps o WHERE o.name = a.name AND o.id IS NOT NULL)
+             ORDER BY name COLLATE NOCASE, id",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(SourceApp {
+                name: r.get(0)?,
+                id: r.get(1)?,
+            })
+        })?;
+        rows.collect()
     }
 
     /// Image paths of all items.
@@ -820,6 +864,29 @@ mod tests {
         // Assert
         assert_eq!(removed, (1, vec![]));
         assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["pinned", "copied again", "kept"]);
+    }
+
+    #[test]
+    fn source_apps_are_listed_once_with_their_id_when_known() {
+        // Arrange
+        let s = Store::open_in_memory().unwrap();
+        let app = |name: &str, id: Option<&str>| SourceApp { name: name.into(), id: id.map(Into::into) };
+        for (text, from) in [
+            ("1", Some(app("Safari", None))),
+            ("2", Some(app("Safari", Some("com.apple.Safari")))),
+            ("3", Some(app("Safari", Some("com.apple.Safari")))),
+            ("4", Some(app("mail", None))),
+            ("5", None),
+            ("6", Some(app("Notes", None))),
+            ("6", Some(app("Other", Some("org.example.other")))),
+            ("6", Some(app("Notes", Some("com.apple.Notes")))),
+        ] {
+            s.add(NewContent::Text(text), from.as_ref()).unwrap();
+        }
+        // Act
+        let apps = s.source_apps().unwrap();
+        // Assert
+        assert_eq!(apps, vec![app("mail", None), app("Notes", Some("com.apple.Notes")), app("Safari", Some("com.apple.Safari"))]);
     }
 
     #[test]
