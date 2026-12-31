@@ -20,7 +20,9 @@ xcrun notarytool history --keychain-profile "$NOTARY_PROFILE" --output-format js
 (
   # Notarize once after the build using the Keychain credentials. Do not let Tauri notarize.
   unset APPLE_ID APPLE_PASSWORD APPLE_TEAM_ID APPLE_API_KEY APPLE_API_ISSUER APPLE_API_KEY_PATH
-  APPLE_SIGNING_IDENTITY="$SIGN_IDENTITY" CARGO_TARGET_DIR="$target_dir" \
+  # Tauri sets MACOSX_DEPLOYMENT_TARGET=13.0. With it, the strip that Cargo runs in release builds leaves the
+  # string table of proc-macro dylibs misaligned (seen with Xcode 27.3), and dyld on macOS 27 refuses to load them.
+  APPLE_SIGNING_IDENTITY="$SIGN_IDENTITY" CARGO_TARGET_DIR="$target_dir" CARGO_PROFILE_RELEASE_STRIP=none \
     pnpm exec tauri build --bundles app --config '{"bundle":{"macOS":{"hardenedRuntime":true}}}'
 )
 bash scripts/notarize-app.sh "$bundle" "$NOTARY_PROFILE"
