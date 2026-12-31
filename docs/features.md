@@ -12,6 +12,7 @@ it works on macOS and Windows.
 - [Fix the text before you paste it](#fix-the-text-before-you-paste-it)
 - [Actions on each item, with AI ones marked](#actions-on-each-item-with-ai-ones-marked)
 - [Run your own commands on an item](#run-your-own-commands-on-an-item)
+- [Send an item to another machine's clipboard over SSH](#send-an-item-to-another-machines-clipboard-over-ssh)
 - [Split an item into lines](#split-an-item-into-lines)
 - [Show an item as a QR code](#show-an-item-as-a-qr-code)
 - [Type an item key by key where paste does not work](#type-an-item-key-by-key-where-paste-does-not-work)
@@ -69,7 +70,8 @@ The buttons above it change the selection, or all the text when nothing is selec
 
 ![Pointing at an item shows its action buttons; the translate and chat buttons have a gold AI badge](images/actions.png)
 
-Point at an item and its actions appear: run a command, split, type, show as a QR code, translate, chat, pin and delete.
+Point at an item and its actions appear: run a command, split, type, show as a QR code, translate, chat, send via SSH,
+pin and delete.
 Every action that sends the text to an AI service has a gold **AI** badge, so you do not send a password or a
 private note by accident. Translate is Japanese ↔ English by default and needs an OpenAI or Anthropic API key in the
 settings.
@@ -90,6 +92,30 @@ commands:
 ```
 
 macOS only.
+
+## Send an item to another machine's clipboard over SSH
+
+The send action (paper plane) lists the machines in `ssh_targets` and puts the item, text or image, on the chosen
+machine's clipboard. Nothing is installed there: Stashling runs `ssh` and a command the other machine already has.
+
+```yaml
+ssh_targets:
+  - name: Office Mac
+    host: me@office-mac
+    os: macos        # osascript (JavaScript for Automation)
+  - name: Dev box
+    host: devbox
+    os: linux        # wl-copy, xclip or xsel (xsel: text only)
+ssh_send_max_bytes: 1048576   # items bigger than 1 MB are not sent; 0 = no limit
+```
+
+- `ssh` runs without prompts, so the machine needs key authentication (or an agent) and a host key that is already in
+  `known_hosts`. Hosts from `~/.ssh/config` work.
+- On a Mac, the user must be logged in on its screen. On Linux, Stashling finds the Wayland socket or uses X display
+  `:0`; set `command` (and `image_command` for images) to use something else. The item comes on standard input.
+- Windows is not built in: a program started over SSH on Windows does not reach the clipboard of the desktop session.
+  A Windows machine can still send, to a Mac or Linux machine, with the OpenSSH Client that Windows includes
+  (Settings > System > Optional features).
 
 ## Split an item into lines
 

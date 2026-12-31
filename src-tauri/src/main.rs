@@ -33,6 +33,7 @@ mod pasteboard;
 mod revolver;
 mod settings;
 mod source_app;
+mod ssh_send;
 mod store;
 mod text_tools;
 mod update;
@@ -1038,6 +1039,38 @@ async fn run_command(app: AppHandle, id: i64, index: usize, name: String) -> Cmd
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         code: out.status.code(),
     })
+}
+
+// ---------------------------------------------------------------- send via SSH
+
+#[tauri::command]
+fn list_ssh_targets(state: State<'_, AppState>) -> Vec<ssh_send::TargetSummary> {
+    state.config.lock().unwrap().ssh_targets.iter().map(Into::into).collect()
+}
+
+/// Puts the item on the clipboard of `ssh_targets[index]`; `name` and `host` must still match it.
+#[tauri::command]
+async fn send_via_ssh(app: AppHandle, id: i64, index: usize, name: String, host: String) -> CmdResult<String> {
+    let state = app.state::<AppState>();
+    let (target, max) = {
+        let config = state.config.lock().unwrap();
+        let target = ssh_send::pick(&config.ssh_targets, index, &name, &host)?.clone();
+        (target, config.ssh_send_max_bytes)
+    };
+    let item = load_item(&state, id)?;
+    let (kind, data) = match item.kind.as_str() {
+        "image" => {
+            let path = item.image_path.as_deref().ok_or("image path missing")?;
+            // Checked before reading so a huge file is never loaded only to be refused.
+            let len = std::fs::metadata(path).map_err(err)?.len();
+            ssh_send::check_size(usize::try_from(len).unwrap_or(usize::MAX), max)?;
+            (ssh_send::Kind::Png, std::fs::read(path).map_err(err)?)
+        }
+        _ => (ssh_send::Kind::Text, item.text.unwrap_or_default().into_bytes()),
+    };
+    ssh_send::check_size(data.len(), max)?;
+    ssh_send::send(&target, kind, data).await?;
+    Ok(format!("Sent to {}", target.name))
 }
 
 // ---------------------------------------------------------------- typing
@@ -2213,6 +2246,8 @@ fn main() -> std::process::ExitCode {
             chat_item,
             list_commands,
             run_command,
+            list_ssh_targets,
+            send_via_ssh,
             paste_items,
             type_item,
             delete_items,

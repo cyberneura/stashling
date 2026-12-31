@@ -17,8 +17,8 @@ Website: https://www.cyberneura.com/app/stashling
 - **Pin what you reuse.** Pinned items stay at the top and are never removed to make room for new copies.
 - **Search with several words.** Only items that contain all the words stay.
 - **Fix the text before pasting.** The preview is an editor, with Unindent, Join lines and Smart join (AI).
-- **Actions on each item.** Run your own commands, split into lines, show as a QR code, translate, and type it key by
-  key for a VNC viewer or a password prompt that refuses a paste. Actions that send text to AI have a gold **AI** badge.
+- **Actions on each item.** Run your own commands, split into lines, show as a QR code, translate, send it to another
+  machine's clipboard over SSH, and type it key by key for a VNC viewer or a password prompt that refuses a paste. Actions that send text to AI have a gold **AI** badge.
 - **Revolver and Palette.** Check several items, then copy them one after another with ⌘B from any app, or get one
   copy button per entry. The `stashling` command line tool opens them too.
 - **Chat about an item** with Claude Code, Codex or fm, using the CLI already on your Mac.
@@ -235,6 +235,17 @@ commands:                             # the item text is passed as $1
     command: printf %s "$1" | wc
   - name: Open URL
     command: open -- "$1"
+
+ssh_targets:                          # "Send via SSH" puts an item on these machines' clipboards
+  - name: Office Mac
+    host: me@office-mac               # anything ssh takes, ~/.ssh/config aliases too
+    os: macos                         # macos | linux
+  - name: Dev box
+    host: devbox
+    os: linux
+    # command: my-copy                # optional: your own command for text (reads stdin)
+    # image_command: my-copy          # optional: the same for images (PNG on stdin)
+ssh_send_max_bytes: 1048576           # bigger items are not sent; 0 = no limit
 
 ai:
   provider: openai                    # openai | anthropic

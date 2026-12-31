@@ -31,6 +31,7 @@ src-tauri/src/
   text_tools.rs           Split, reflow (ported from home-files/rust/reflow-clipboard-text), Japanese detection
   ocr.rs                  OCR copy (lets the user pick a region with `screencapture -i` and reads the text with Vision (objc2-vision))
   qr.rs                   QR code SVG (non-ASCII uses UTF-8 ECI + byte mode; `QrCode::new` puts Japanese in Kanji mode and garbles it)
+  ssh_send.rs             "Send via SSH": runs `ssh` with the item on stdin and a command the other machine already has (osascript JXA / wl-copy / xclip / xsel)
   source_app.rs           The app a copy came from and matching it against `ignored_apps`
   revolver.rs             clipboard-revolver (copies entries one after another)
   keytype.rs              Type feature that sends keystrokes one character at a time (ported from pbtype; US layout key code table)
@@ -79,6 +80,16 @@ skills/stashling/         Agent skill (linked from ~/.claude/skills/stashling)
 - Clear History and `keep_days` go by `items.copied_at`, not `updated_at`, which editing also moves. They skip pinned
   items. Clearing deletes only what the question counted, then runs VACUUM and truncates the WAL so the text
   does not stay in the files (`secure_delete` is on for every other delete)
+- Send via SSH (`ssh_targets`, `ssh_send_max_bytes`): `ssh` runs with `BatchMode=yes` (the app cannot answer a
+  password or host key prompt), `-x -a -o ClearAllForwardings=yes` (an X11 forward from the user's ssh config would make
+  the Linux command set this machine's clipboard) and a 60 s timeout; the host is refused if it starts with `-`, and
+  the panel's pick must still match both name and host. macOS text goes through JXA, not pbcopy (pbcopy needs a locale
+  and files RTF-looking text as RTF). The remote command goes
+  through the login shell there (zsh, bash or fish), so built-in commands keep to words and single-quoted strings with
+  no backslash or single quote inside; the Linux one is wrapped in `sh -c '...'`. wl-copy / xclip stay in the
+  background, so their output must go to /dev/null or ssh waits for them. xclip gets no type for text (`-t` would offer only
+  that one target); wl-copy gets `text/plain;charset=utf-8` (it adds the other text types itself). The panel gets only names and hosts; the commands stay in Rust. Windows as a target is
+  not built in (an SSH session there cannot reach the desktop clipboard)
 - 2D codes (QR) are generated as SVG with the Rust `qrcode` crate and shown in a dialog inside the panel
 - Text is edited directly in the preview area (textarea) on the right of the panel and saved 400ms after input, and
   before switching items or running an action.

@@ -5,6 +5,7 @@
 //! that starting the app never triggers a 1Password prompt.
 
 use crate::source_app::IgnoredApp;
+use crate::ssh_send::SshTarget;
 use serde::{Deserialize, Serialize};
 use serde_yaml::{Mapping, Value};
 use std::path::{Path, PathBuf};
@@ -49,6 +50,24 @@ commands:
   # - name: Open URL
   #   command: open
 
+# "Send via SSH" puts an item on another machine's clipboard. Nothing is installed there:
+# os: macos uses osascript (the user must be logged in on screen),
+# os: linux uses wl-copy, xclip or xsel. ssh runs without prompts, so the host needs key
+# authentication (or an agent) and a known host key. Hosts from ~/.ssh/config work. Example:
+#   ssh_targets:
+#     - name: Office Mac
+#       host: me@office-mac
+#       os: macos
+#     - name: Dev box
+#       host: devbox
+#       os: linux
+#       # command: my-copy          # optional: your own command for text (it reads stdin)
+#       # image_command: my-copy    # optional: the same for images (PNG on stdin)
+ssh_targets: []
+
+# Items bigger than this many bytes are not sent over SSH. 0 = no limit.
+ssh_send_max_bytes: 1048576
+
 # AI features (smart join, translate) send the item to this provider.
 ai:
   provider: openai          # openai | anthropic
@@ -92,6 +111,9 @@ pub struct Config {
     pub type_delay_seconds: u64,
     pub type_interval_ms: u64,
     pub commands: Vec<UserCommand>,
+    pub ssh_targets: Vec<SshTarget>,
+    /// 0: no limit.
+    pub ssh_send_max_bytes: u64,
     pub ai: AiConfig,
     #[serde(skip_serializing)]
     pub config_override_command: Option<String>,
@@ -135,6 +157,8 @@ impl Default for Config {
             type_delay_seconds: 3,
             type_interval_ms: 100,
             commands: Vec::new(),
+            ssh_targets: Vec::new(),
+            ssh_send_max_bytes: 1024 * 1024,
             ai: AiConfig::default(),
             config_override_command: None,
         }
