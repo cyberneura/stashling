@@ -5,7 +5,7 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { tooltip } from './tooltip';
   import { isWindows, modKey, modLabel } from './platform';
-  import { api, errorText, formatHotkey, isTypeable, relativeTime, type CommandOutput, type Item, type UserCommand } from './api';
+  import { api, errorText, formatHotkey, isTypeable, relativeTime, type CommandOutput, type Item, type SshTarget, type UserCommand } from './api';
 
   const PAGE = 100;
 
@@ -17,6 +17,7 @@
   let notice = $state<{ text: string; error: boolean } | null>(null);
   let menu = $state<{ id: number; kind: MenuKind; below: boolean } | null>(null);
   let commands = $state<UserCommand[]>([]);
+  let sshTargets = $state<SshTarget[]>([]);
   let output = $state<CommandOutput | null>(null);
   let revolver = $state<string | null>(null);
   let bufferOn = $state(false);
@@ -131,7 +132,7 @@
     editorEl.setSelectionRange(editorEl.value.length, editorEl.value.length);
   }
 
-  type MenuKind = 'split' | 'command';
+  type MenuKind = 'split' | 'command' | 'ssh';
   /// Rough height of the tallest action menu; used to decide whether it fits above the row.
   const MENU_SPACE = 150;
 
@@ -249,6 +250,7 @@
     load();
     refreshStatus();
     api.listCommands().then((c) => (commands = c));
+    api.listSshTargets().then((t) => (sshTargets = t));
     const unlisten = [
       listen('history-changed', () => load(true, true)),
       listen('panel-shown', async () => {
@@ -265,6 +267,7 @@
         await load();
         await refreshStatus();
         commands = await api.listCommands();
+        sshTargets = await api.listSshTargets();
         listEl?.scrollTo({ top: 0 });
         scrollSelectedIntoView();
         await tick();
@@ -500,6 +503,12 @@
       closeQr();
       output = r;
     }
+  }
+
+  async function sendViaSsh(item: Item, index: number) {
+    const target = sshTargets[index];
+    const notice = await run(item.id, () => api.sendViaSsh(item.id, index, target));
+    if (notice) showNotice(notice);
   }
 
   async function saveOutput() {
@@ -828,6 +837,9 @@
                 </button>
               {/if}
             {/if}
+            <button class="fn hover:bg-sky-300!" use:tooltip={"Send to another machine's clipboard via SSH"} aria-label="Send to another machine's clipboard via SSH" onclick={(e) => openMenu(e, item, 'ssh')}>
+              <i class="bi bi-send"></i>
+            </button>
             <button class="fn hover:bg-amber-300!" use:tooltip={`${item.pinned ? 'Unpin' : 'Pin to the top'} (${modLabel('P')})`} aria-label={`${item.pinned ? 'Unpin' : 'Pin to the top'} (${modLabel('P')})`} onclick={() => togglePin(item)}>
               <i class="bi {item.pinned ? 'bi-pin-angle-fill' : 'bi-pin-angle'}"></i>
             </button>
@@ -847,6 +859,14 @@
               {#if menu?.kind === 'split'}
                 <button class="mi" onclick={() => split(item, 'lines')}><i class="bi bi-list"></i>Split by line</button>
                 <button class="mi" onclick={() => split(item, 'paragraphs')}><i class="bi bi-paragraph"></i>Split by blank line</button>
+              {:else if menu?.kind === 'ssh'}
+                {#each sshTargets as target, ti}
+                  <button class="mi" use:tooltip={target.host} onclick={() => sendViaSsh(item, ti)}>
+                    <i class="bi bi-send"></i>{target.name}
+                  </button>
+                {:else}
+                  <div class="px-3 py-1.5 text-xs text-zinc-400">No SSH targets. Add them under <code>ssh_targets:</code> in config.yaml.</div>
+                {/each}
               {:else}
                 {#each commands as cmd, ci}
                   <button class="mi" use:tooltip={cmd.command} onclick={() => runCommand(item, ci)}>

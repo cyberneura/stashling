@@ -19,6 +19,7 @@ export type Item = {
 /** `id`: bundle identifier on macOS, executable file name on Windows. */
 export type AppName = { name: string; id?: string | null };
 export type UserCommand = { name: string; command: string };
+export type SshTarget = { name: string; host: string };
 export type CommandOutput = { stdout: string; stderr: string; code: number | null };
 export type PasteOutcome = { pasted: boolean; notice: string | null };
 export type BufferState = { text: string; enabled: boolean };
@@ -84,6 +85,10 @@ export const api = {
   listCommands: () => invoke<UserCommand[]>('list_commands'),
   runCommand: (id: number, index: number, name: string) =>
     invoke<CommandOutput>('run_command', { id, index, name }),
+  listSshTargets: () => invoke<SshTarget[]>('list_ssh_targets'),
+  /** Resolves to the notice to show ("Sent to …"). */
+  sendViaSsh: (id: number, index: number, target: SshTarget) =>
+    invoke<string>('send_via_ssh', { id, index, name: target.name, host: target.host }),
   typeItem: (id: number) => invoke<void>('type_item', { id }),
   pasteItems: (ids: number[], paste: boolean) => invoke<PasteOutcome>('paste_items', { ids, paste }),
   deleteItems: (ids: number[]) => invoke<void>('delete_items', { ids }),
