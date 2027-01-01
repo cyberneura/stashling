@@ -160,6 +160,8 @@
     | { choices: ActionRun[]; empty?: { text: string; key: string } }
   );
 
+  const IMAGE_TEXT_TOOLTIP = 'Add the text in this image as a new item (read on this Mac, nothing is sent)';
+
   /** What can be done with an item: the hover buttons and the ⌘K menu are both made from this. */
   function actionsFor(item: Item): ItemAction[] {
     const isText = item.kind === 'text';
@@ -220,6 +222,14 @@
         ai: true,
         label: 'Chat about this text',
         run: () => chat(item),
+      },
+      !isText && !isWindows && {
+        id: 'image-text',
+        icon: 'bi-body-text',
+        hover: 'hover:bg-lime-300!',
+        tooltip: IMAGE_TEXT_TOOLTIP,
+        label: 'Copy text from the image',
+        run: () => copyImageText(item),
       },
       {
         id: 'ssh',
@@ -455,6 +465,15 @@
     return load(true, true);
   }
 
+  /** Shows the text an action made. `gen` is `panelGen` from before the action. */
+  async function revealResult(id: number, gen: number) {
+    // The panel was closed and opened again meanwhile, so what is selected is for something else.
+    if (gen !== panelGen) return;
+    // The result is text with no source app. A filter would hide it, and ↵ would act on another item.
+    filter = { kind: null, app: null };
+    await reveal(id);
+  }
+
   function onQueryInput() {
     clearTimeout(searchTimer);
     searchTimer = setTimeout(relist, 120);
@@ -601,9 +620,10 @@
   }
 
   async function split(item: Item, mode: 'lines' | 'paragraphs') {
+    const gen = panelGen;
     const r = await run(item.id, async () => {
       const r = await api.splitItem(item.id, mode);
-      await reveal(r.firstId);
+      await revealResult(r.firstId, gen);
       return r;
     });
     if (r) showNotice(`Split into ${r.count} items`);
@@ -671,11 +691,30 @@
   }
 
   async function translate(item: Item) {
+    const gen = panelGen;
     const done = await run(item.id, async () => {
-      await reveal((await api.translateItem(item.id)).id);
+      await revealResult((await api.translateItem(item.id)).id, gen);
       return true;
     });
     if (done) showNotice('Translated as a new item');
+  }
+
+  async function copyImageText(item: Item) {
+    // The spinner that covers a busy row goes away when an action starts on another row.
+    if (running > 0) {
+      showNotice('Another action is still running', true);
+      return;
+    }
+    const gen = panelGen;
+    const done = await run(
+      item.id,
+      async () => {
+        await revealResult((await api.imageTextItem(item.id)).id, gen);
+        return true;
+      },
+      false
+    );
+    if (done) showNotice('Added the text as a new item');
   }
 
   async function typeIt(item: Item) {
@@ -1147,8 +1186,17 @@
 
     <!-- preview -->
     {#if current?.kind === 'image' && current.imagePath}
-      <div class="scrollbar-thin min-w-0 flex-1 overflow-auto p-3">
+      <div class="flex min-w-0 flex-1 flex-col">
+      {#if !isWindows}
+        <div class="flex items-center gap-1 border-b border-zinc-800 px-2 py-1 text-xs">
+          <button class="tb" disabled={running > 0} use:tooltip={IMAGE_TEXT_TOOLTIP} onclick={() => current && copyImageText(current)}>
+            <i class="bi bi-body-text"></i>Copy text
+          </button>
+        </div>
+      {/if}
+      <div class="scrollbar-thin min-h-0 flex-1 overflow-auto p-3">
         <img src={convertFileSrc(current.imagePath)} alt="" class="max-w-full rounded border border-zinc-700" />
+      </div>
       </div>
     {:else if current}
       <div class="flex min-w-0 flex-1 flex-col">

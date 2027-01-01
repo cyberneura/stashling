@@ -77,6 +77,8 @@ export const api = {
   smartJoinText: (text: string) => invoke<string>('smart_join_text', { text }),
   qrCodeSvg: (id: number) => invoke<string>('qr_code_svg', { id }),
   translateItem: (id: number) => invoke<Item>('translate_item', { id }),
+  /** Adds the text in an image as a new item (macOS only). */
+  imageTextItem: (id: number) => invoke<Item>('image_text_item', { id }),
   chatItem: (id: number) => invoke<void>('chat_item', { id }),
   settingsLoad: () => invoke<SettingsPage>('settings_load'),
   settingsSave: (form: SettingsForm, revision: string) => invoke<SaveResult>('settings_save', { form, revision }),

@@ -24,6 +24,7 @@ it works on macOS and Windows.
 - [Pause recording, or leave out an app](#pause-recording-or-leave-out-an-app)
 - [Clear the history, or let it expire](#clear-the-history-or-let-it-expire)
 - [Copy the text in a part of the screen](#copy-the-text-in-a-part-of-the-screen)
+- [Copy the text in an image you copied](#copy-the-text-in-an-image-you-copied)
 - [Update from the menu](#update-from-the-menu)
 
 ## Paste from the history into the app you were using
@@ -215,6 +216,12 @@ then deleted. Pinned items are always kept.
 Press ⇧⌘2 and select an area of the screen. The text in it (Japanese and English) is copied and added to the history,
 and the screenshot is deleted right away. It is off by default (turn it on in Settings) and needs Screen Recording
 permission. macOS only.
+
+## Copy the text in an image you copied
+
+Select an image in the history and press **Copy text** above its preview (or choose it in the ⌘K menu). The text in it
+(Japanese and English) is added as a new item and selected, ready to paste, split, translate or search. The image stays.
+It is read on your Mac and sent nowhere, and works without Screen Recording permission. macOS only.
 
 ## Update from the menu
 
