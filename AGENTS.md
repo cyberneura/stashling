@@ -75,6 +75,8 @@ skills/stashling/         Agent skill (linked from ~/.claude/skills/stashling)
   above the editor. They replace it with `execCommand('insertText')`, so ⌘Z undoes them
 - Pinned items (`items.pinned`) form their own group above the others: moving stays within the group and `prune` skips
   them. Results that the panel should show are selected by id (`reveal`), not as row 0, which may be a pinned item
+- What can be done with an item is defined once, in `actionsFor` (HistoryPanel.svelte). The hover buttons and the ⌘K menu
+  are both made from it, so add an action there, with `ai: true` if it sends the item to an AI provider
 - The history filter (`store::Filter`) is applied in SQL before LIMIT / OFFSET; paging breaks if rows are dropped in the
   frontend. An app is matched by `source_app_id`, and by name only for items recorded before ids were stored
 - Pause Recording is state (`kv`), not config: the watcher keeps advancing `last` while paused, and resuming marks the

@@ -81,6 +81,10 @@ The buttons above it change the selection, or all the text when nothing is selec
 
 Point at an item and its actions appear: run a command, split, type, show as a QR code, translate, chat, send via SSH,
 pin and delete.
+
+Without the mouse, press ⌘K for the same actions on the selected item. Your own commands and your SSH targets are listed
+one by one. Type a part of the name, such as "upper", and press ↵ to run it, or Esc to go back.
+
 Every action that sends the text to an AI service has a gold **AI** badge, so you do not send a password or a
 private note by accident. Translate is Japanese ↔ English by default and needs an OpenAI or Anthropic API key in the
 settings.

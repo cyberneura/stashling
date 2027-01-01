@@ -2,10 +2,14 @@
   export type PickerEntry = {
     id: string;
     label: string;
+    /** Shown dimmed after the label; not searched. */
+    detail?: string;
     section?: string;
     icon?: string;
     /** Shown with a check mark: the current choice of its section. */
     checked?: boolean;
+    /** Picking it sends something to an AI provider: shown with the gold AI mark. */
+    ai?: boolean;
   };
 </script>
 
@@ -21,10 +25,12 @@
     entries: PickerEntry[];
     /** Where it opens, as classes of the positioned box. */
     position: string;
+    /** Shown when there is nothing to pick from. */
+    none?: string;
     onpick: (entry: PickerEntry) => void;
     onclose: () => void;
   };
-  let { label, entries, position, onpick, onclose }: Props = $props();
+  let { label, entries, position, none = 'No matches', onpick, onclose }: Props = $props();
 
   let text = $state('');
   let at = $state(0);
@@ -104,11 +110,12 @@
         onclick={() => onpick(entry)}
       >
         {#if entry.icon}<i class="bi {entry.icon} text-zinc-300"></i>{/if}
-        <span class="min-w-0 flex-1 truncate">{entry.label}</span>
+        <span class="min-w-0 flex-1 truncate">{entry.label}{#if entry.detail}{" "}<span class="ml-2 text-[10px] text-zinc-400">{entry.detail}</span>{/if}</span>
+        {#if entry.ai}<span class="ai-inline">AI</span>{/if}
         {#if entry.checked}<i class="bi bi-check-lg" role="img" aria-label="Selected"></i>{/if}
       </button>
     {:else}
-      <div class="px-3 py-1.5 text-xs text-zinc-400">No matches</div>
+      <div class="px-3 py-1.5 text-xs text-zinc-400">{none}</div>
     {/each}
   </div>
 </div>

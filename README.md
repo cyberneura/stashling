@@ -68,7 +68,7 @@ on its own.
   when the history is full. Copying the same content again or editing the text keeps the pin. You can reorder pinned
   items among themselves, and deleting works on them as on any other item. The panel opens with the latest copy
   selected, not the first pinned item; ⌘1–⌘9 count from the top of the list, pinned items included.
-- Actions that appear in the bottom-right corner when you hover over an item:
+- Actions that appear in the bottom-right corner when you hover over an item, and in the ⌘K menu of the selected one:
 
 | Icon | Action | Sends data outside? |
 |---|---|---|
@@ -185,6 +185,7 @@ The chat window talks to an AI CLI on your Mac:
 | ⌘↵ | Copy only |
 | ⌘1 – ⌘9 | Paste the n-th item |
 | ⌘E | Move the cursor to the editor (Esc to go back) |
+| ⌘K | Choose an action for the selected item (the same ones as the hover buttons; type to find one) |
 | ⌘P | Pin to the top, or unpin |
 | ⌘F | Show only one type (text, links, images) or the items copied from one app |
 | ⌘⌫ | Delete |
