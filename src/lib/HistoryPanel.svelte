@@ -15,13 +15,17 @@
   let filter = $state<ItemFilter>({ kind: null, app: null });
   const filtering = $derived(filter.kind !== null || filter.app !== null);
   /** The list open over the panel; it takes the keys while shown. */
-  let picker = $state<'filter' | null>(null);
+  let picker = $state<'filter' | 'actions' | null>(null);
+  /** The item the action menu was opened for. By id: a new copy moves the rows meanwhile. */
+  let actionId = $state<number | null>(null);
   let apps = $state<AppName[]>([]);
   let selected = $state(0);
   let hasMore = $state(true);
+  /** The item that shows the spinner. Actions on two items can overlap; `running` counts them. */
   let busyId = $state<number | null>(null);
+  let running = $state(0);
   let notice = $state<{ text: string; error: boolean } | null>(null);
-  let menu = $state<{ id: number; kind: MenuKind; below: boolean } | null>(null);
+  let menu = $state<{ id: number; kind: string; below: boolean } | null>(null);
   let commands = $state<UserCommand[]>([]);
   let sshTargets = $state<SshTarget[]>([]);
   let output = $state<CommandOutput | null>(null);
@@ -71,6 +75,9 @@
 
   const current = $derived(items[selected] ?? null);
   const currentId = $derived(current?.id ?? null);
+  /** Null while the menu is open when the item left the list. The menu stays, empty: closing it
+   * would let the ↵ meant for it paste another item. */
+  const actionItem = $derived((picker === 'actions' && items.find((i) => i.id === actionId)) || null);
 
   $effect(() => {
     if (draft && draft.id !== currentId) {
@@ -138,12 +145,137 @@
     editorEl.setSelectionRange(editorEl.value.length, editorEl.value.length);
   }
 
-  type MenuKind = 'split' | 'command' | 'ssh';
+  type ActionRun = { label: string; icon: string; tooltip?: string; run: () => unknown };
+  type ItemAction = {
+    id: string;
+    icon: string;
+    /** Background of the hover button under the pointer. */
+    hover: string;
+    tooltip: string;
+    /** Sends the item to an AI provider, which must show. */
+    ai?: boolean;
+  } & (
+    | { label: string; run: () => unknown }
+    /** The button opens a menu of these; `empty` is shown when there are none. */
+    | { choices: ActionRun[]; empty?: { text: string; key: string } }
+  );
+
+  /** What can be done with an item: the hover buttons and the ⌘K menu are both made from this. */
+  function actionsFor(item: Item): ItemAction[] {
+    const isText = item.kind === 'text';
+    const all: (ItemAction | false)[] = [
+      isText && !isWindows && {
+        id: 'command',
+        icon: 'bi-terminal',
+        hover: 'hover:bg-green-400!',
+        tooltip: 'Run a command with this text',
+        choices: commands.map((cmd, i) => ({
+          label: cmd.name,
+          icon: 'bi-terminal',
+          tooltip: cmd.command,
+          run: () => runCommand(item, i),
+        })),
+        empty: { text: 'No commands.', key: 'commands:' },
+      },
+      isText && {
+        id: 'split',
+        icon: 'bi-scissors',
+        hover: 'hover:bg-violet-400!',
+        tooltip: 'Split',
+        choices: [
+          { label: 'Split by line', icon: 'bi-list', run: () => split(item, 'lines') },
+          { label: 'Split by blank line', icon: 'bi-paragraph', run: () => split(item, 'paragraphs') },
+        ],
+      },
+      isText && {
+        id: 'qr',
+        icon: 'bi-qr-code',
+        hover: 'hover:bg-teal-400!',
+        tooltip: 'Create 2D Code',
+        label: 'Create 2D Code (QR code)',
+        run: () => showQr(item),
+      },
+      isText && isTypeable(item.text) && {
+        id: 'type',
+        icon: 'bi-keyboard',
+        hover: 'hover:bg-orange-300!',
+        tooltip: 'Type it key by key after a countdown (for VNC, password prompts)',
+        label: 'Type key by key',
+        run: () => typeIt(item),
+      },
+      isText && {
+        id: 'translate',
+        icon: 'bi-translate',
+        hover: 'hover:bg-yellow-300!',
+        tooltip: 'Translate (sends the text to the AI provider)',
+        ai: true,
+        label: 'Translate',
+        run: () => translate(item),
+      },
+      isText && !isWindows && {
+        id: 'chat',
+        icon: 'bi-chat-dots',
+        hover: 'hover:bg-indigo-300!',
+        tooltip: 'Chat with AI about this text (Claude Code / Codex / fm)',
+        ai: true,
+        label: 'Chat about this text',
+        run: () => chat(item),
+      },
+      {
+        id: 'ssh',
+        icon: 'bi-send',
+        hover: 'hover:bg-sky-300!',
+        tooltip: "Send to another machine's clipboard via SSH",
+        choices: sshTargets.map((target, i) => ({
+          label: target.name,
+          icon: 'bi-send',
+          tooltip: target.host,
+          run: () => sendViaSsh(item, i),
+        })),
+        empty: { text: 'No SSH targets.', key: 'ssh_targets:' },
+      },
+      {
+        id: 'pin',
+        icon: item.pinned ? 'bi-pin-angle-fill' : 'bi-pin-angle',
+        hover: 'hover:bg-amber-300!',
+        tooltip: `${item.pinned ? 'Unpin' : 'Pin to the top'} (${modLabel('P')})`,
+        label: item.pinned ? 'Unpin' : 'Pin to the top',
+        run: () => togglePin(item),
+      },
+      {
+        id: 'delete',
+        icon: 'bi-trash',
+        hover: 'hover:bg-red-400!',
+        tooltip: `Delete (${modLabel('⌫')})`,
+        label: 'Delete',
+        run: () => remove(item),
+      },
+    ];
+    return all.filter((a) => a !== false);
+  }
+
+  /** In the ⌘K menu every choice is an entry, named so that it can be told from the others. */
+  const CHOICE_PREFIX: Record<string, string> = { command: 'Run ', ssh: 'Send via SSH to ' };
+  const actionEntries = $derived(
+    (actionItem ? actionsFor(actionItem) : []).flatMap((a): (PickerEntry & { run: () => unknown })[] =>
+      'run' in a
+        ? [{ id: a.id, label: a.label, icon: a.icon, ai: a.ai, run: a.run }]
+        : a.choices.map((c, i) => ({
+            id: `${a.id}:${i}`,
+            label: (CHOICE_PREFIX[a.id] ?? '') + c.label,
+            detail: c.tooltip,
+            icon: c.icon,
+            ai: a.ai,
+            run: c.run,
+          }))
+    )
+  );
+
   /// Rough height of the tallest action menu; used to decide whether it fits above the row.
   const MENU_SPACE = 150;
 
   // The list clips its overflow, so a menu above a row near the top would be cut off.
-  function openMenu(e: MouseEvent, item: Item, kind: MenuKind) {
+  function openMenu(e: MouseEvent, item: Item, kind: string) {
     const row = (e.currentTarget as HTMLElement).closest('[data-index]');
     const space = row && listEl ? row.getBoundingClientRect().top - listEl.getBoundingClientRect().top : 0;
     menu = { id: item.id, kind, below: space < MENU_SPACE };
@@ -203,7 +335,7 @@
         }
         // Keep the edited item selected by id: a new copy at the top or a search that
         // no longer matches would otherwise put another item under the typing cursor.
-        const keep = editingId ?? draft?.id ?? null;
+        const keep = editingId ?? actionItem?.id ?? draft?.id ?? null;
         if (keep !== null && !page.some((i) => i.id === keep)) {
           // An edit can make the item stop matching the search; keep it while it has focus.
           const old = items.findIndex((i) => i.id === keep);
@@ -218,7 +350,7 @@
           // Not found when a search or a filter hides it; the first match is selected then.
           const target = wanted;
           wanted = null;
-          if (!editing) {
+          if (!editing && !actionItem) {
             selected = Math.max(0, target === 'newest' ? newestIndex(page) : page.findIndex((i) => i.id === target));
             scrollSelectedIntoView();
           }
@@ -287,7 +419,7 @@
         listEl?.scrollTo({ top: 0 });
         scrollSelectedIntoView();
         await tick();
-        searchEl?.focus();
+        if (!picker) searchEl?.focus();
       }),
       listen('buffer-changed', () => api.bufferGet().then((b) => (bufferOn = b.enabled))),
       listen<boolean>('paused-changed', (e) => (paused = e.payload)),
@@ -331,7 +463,7 @@
   /** Reads the list for what is searched and filtered now. */
   function relist() {
     clearTimeout(searchTimer);
-    if (!editing) selected = 0;
+    if (!editing && picker !== 'actions') selected = 0;
     wanted = query || filtering ? null : 'newest';
     return load();
   }
@@ -368,9 +500,24 @@
     })),
   ]);
 
+  /** A running action can end with a dialog over the picker, and a transform moves the focus to the editor. */
+  const canOpenPicker = () => !output && !qr && !picker && running === 0 && !transforming;
+
+  function openActions() {
+    if (!current || !canOpenPicker()) return;
+    menu = null;
+    actionId = current.id;
+    picker = 'actions';
+  }
+
+  function pickAction({ id }: PickerEntry) {
+    const entry = actionEntries.find((a) => a.id === id);
+    closePicker();
+    entry?.run();
+  }
+
   async function openFilter() {
-    // A running action can end with a dialog, which would open over the picker.
-    if (output || qr || picker || busyId !== null) return;
+    if (!canOpenPicker()) return;
     menu = null;
     // Opened before the apps are read, so Esc and a second ⌘F find it open.
     picker = 'filter';
@@ -414,6 +561,7 @@
   /** `readsText` false: the action does not use the text, so an unsaved edit does not stop it. */
   async function run<T>(id: number, action: () => Promise<T>, readsText = true): Promise<T | undefined> {
     busyId = id;
+    running++;
     menu = null;
     try {
       // Actions read the item from the database, so typed text must be stored first.
@@ -423,7 +571,8 @@
       showNotice(errorText(e), true);
       return undefined;
     } finally {
-      busyId = null;
+      running--;
+      if (busyId === id) busyId = null;
     }
   }
 
@@ -452,11 +601,12 @@
   }
 
   async function split(item: Item, mode: 'lines' | 'paragraphs') {
-    const r = await run(item.id, () => api.splitItem(item.id, mode));
-    if (r) {
-      reveal(r.firstId);
-      showNotice(`Split into ${r.count} items`);
-    }
+    const r = await run(item.id, async () => {
+      const r = await api.splitItem(item.id, mode);
+      await reveal(r.firstId);
+      return r;
+    });
+    if (r) showNotice(`Split into ${r.count} items`);
   }
 
   function closeQr() {
@@ -521,11 +671,11 @@
   }
 
   async function translate(item: Item) {
-    const r = await run(item.id, () => api.translateItem(item.id));
-    if (r) {
-      reveal(r.id);
-      showNotice('Translated as a new item');
-    }
+    const done = await run(item.id, async () => {
+      await reveal((await api.translateItem(item.id)).id);
+      return true;
+    });
+    if (done) showNotice('Translated as a new item');
   }
 
   async function typeIt(item: Item) {
@@ -587,7 +737,9 @@
   }
 
   async function runCommand(item: Item, index: number) {
-    const r = await run(item.id, () => api.runCommand(item.id, index, commands[index].name));
+    // Taken now: the commands can be read again while a save is awaited.
+    const { name } = commands[index];
+    const r = await run(item.id, () => api.runCommand(item.id, index, name));
     if (r) {
       closeQr();
       output = r;
@@ -626,6 +778,11 @@
       if (!e.repeat) openFilter();
       return;
     }
+    if (plainMod && e.key.toLowerCase() === 'k') {
+      e.preventDefault();
+      if (!e.repeat) openActions();
+      return;
+    }
     if (picker) {
       // The picker handles its keys; Ctrl+P must still not reach WebView2, which would print.
       if (plainMod && e.key.toLowerCase() === 'p') e.preventDefault();
@@ -639,7 +796,7 @@
     // Before the editor's own keys: WebView2 would open its print dialog for Ctrl+P.
     if (plainMod && e.key.toLowerCase() === 'p') {
       e.preventDefault();
-      if (current && !e.repeat && !output && !qr && busyId === null) togglePin(current);
+      if (current && !e.repeat && !output && !qr && running === 0) togglePin(current);
       return;
     }
     if (e.target === editorEl) {
@@ -936,41 +1093,17 @@
 
           <!-- hover actions -->
           <div class="hover-menu absolute right-2 bottom-1.5 z-10 gap-1.5" onclick={(e) => e.stopPropagation()} role="presentation">
-            {#if item.kind === 'text'}
-              {#if !isWindows}
-                <button class="fn hover:bg-green-400!" use:tooltip={"Run a command with this text"} aria-label="Run a command with this text" onclick={(e) => openMenu(e, item, 'command')}>
-                  <i class="bi bi-terminal"></i>
-                </button>
-              {/if}
-              <button class="fn hover:bg-violet-400!" use:tooltip={"Split"} aria-label="Split" onclick={(e) => openMenu(e, item, 'split')}>
-                <i class="bi bi-scissors"></i>
+            {#each actionsFor(item) as a (a.id)}
+              <button
+                class="fn {a.hover}"
+                class:ai={a.ai}
+                use:tooltip={a.tooltip}
+                aria-label={a.tooltip}
+                onclick={(e) => ('run' in a ? a.run() : openMenu(e, item, a.id))}
+              >
+                <i class="bi {a.icon}"></i>{#if a.ai}<span class="ai-mark">AI</span>{/if}
               </button>
-              <button class="fn hover:bg-teal-400!" use:tooltip={"Create 2D Code"} aria-label="Create 2D Code" onclick={() => showQr(item)}>
-                <i class="bi bi-qr-code"></i>
-              </button>
-              {#if isTypeable(item.text)}
-                <button class="fn hover:bg-orange-300!" use:tooltip={"Type it key by key after a countdown (for VNC, password prompts)"} aria-label="Type it key by key after a countdown" onclick={() => typeIt(item)}>
-                  <i class="bi bi-keyboard"></i>
-                </button>
-              {/if}
-              <button class="fn ai hover:bg-yellow-300!" use:tooltip={"Translate (sends the text to the AI provider)"} aria-label="Translate (sends the text to the AI provider)" onclick={() => translate(item)}>
-                <i class="bi bi-translate"></i><span class="ai-mark">AI</span>
-              </button>
-              {#if !isWindows}
-                <button class="fn ai hover:bg-indigo-300!" use:tooltip={"Chat with AI about this text (Claude Code / Codex / fm)"} aria-label="Chat with AI about this text (Claude Code / Codex / fm)" onclick={() => chat(item)}>
-                  <i class="bi bi-chat-dots"></i><span class="ai-mark">AI</span>
-                </button>
-              {/if}
-            {/if}
-            <button class="fn hover:bg-sky-300!" use:tooltip={"Send to another machine's clipboard via SSH"} aria-label="Send to another machine's clipboard via SSH" onclick={(e) => openMenu(e, item, 'ssh')}>
-              <i class="bi bi-send"></i>
-            </button>
-            <button class="fn hover:bg-amber-300!" use:tooltip={`${item.pinned ? 'Unpin' : 'Pin to the top'} (${modLabel('P')})`} aria-label={`${item.pinned ? 'Unpin' : 'Pin to the top'} (${modLabel('P')})`} onclick={() => togglePin(item)}>
-              <i class="bi {item.pinned ? 'bi-pin-angle-fill' : 'bi-pin-angle'}"></i>
-            </button>
-            <button class="fn hover:bg-red-400!" use:tooltip={`Delete (${modLabel('⌫')})`} aria-label={`Delete (${modLabel('⌫')})`} onclick={() => remove(item)}>
-              <i class="bi bi-trash"></i>
-            </button>
+            {/each}
           </div>
 
           {#if menu?.id === item.id}
@@ -981,26 +1114,15 @@
               tabindex="-1"
               onkeydown={() => {}}
             >
-              {#if menu?.kind === 'split'}
-                <button class="mi" onclick={() => split(item, 'lines')}><i class="bi bi-list"></i>Split by line</button>
-                <button class="mi" onclick={() => split(item, 'paragraphs')}><i class="bi bi-paragraph"></i>Split by blank line</button>
-              {:else if menu?.kind === 'ssh'}
-                {#each sshTargets as target, ti}
-                  <button class="mi" use:tooltip={target.host} onclick={() => sendViaSsh(item, ti)}>
-                    <i class="bi bi-send"></i>{target.name}
-                  </button>
-                {:else}
-                  <div class="px-3 py-1.5 text-xs text-zinc-400">No SSH targets. Add them under <code>ssh_targets:</code> in config.yaml.</div>
-                {/each}
-              {:else}
-                {#each commands as cmd, ci}
-                  <button class="mi" use:tooltip={cmd.command} onclick={() => runCommand(item, ci)}>
-                    <i class="bi bi-terminal"></i>{cmd.name}
-                  </button>
-                {:else}
-                  <div class="px-3 py-1.5 text-xs text-zinc-400">No commands. Add them under <code>commands:</code> in config.yaml.</div>
-                {/each}
-              {/if}
+              {#each actionsFor(item).filter((a) => a.id === menu?.kind) as a (a.id)}
+                {#if 'choices' in a}
+                  {#each a.choices as choice}
+                    <button class="mi" use:tooltip={choice.tooltip} onclick={choice.run}><i class="bi {choice.icon}"></i>{choice.label}</button>
+                  {:else}
+                    <div class="px-3 py-1.5 text-xs text-zinc-400">{a.empty?.text} Add them under <code>{a.empty?.key}</code> in config.yaml.</div>
+                  {/each}
+                {/if}
+              {/each}
             </div>
           {/if}
 
@@ -1073,13 +1195,15 @@
     {#if notice}
       <span class={notice.error ? 'text-red-400' : 'text-emerald-400'}>{notice.text}</span>
     {:else}
-      <span>↵ paste</span><span>{modLabel('↵')} copy</span><span>{modLabel('1–9')} quick paste</span><span>{modLabel('E')} edit</span><span>{modLabel('P')} pin</span><span>{modLabel('F')} filter</span><span>{modLabel('⌫')} delete</span>
+      <span>↵ paste</span><span>{modLabel('↵')} copy</span><span>{modLabel('1–9')} quick paste</span><span>{modLabel('E')} edit</span><span>{modLabel('K')} actions</span><span>{modLabel('P')} pin</span><span>{modLabel('F')} filter</span><span>{modLabel('⌫')} delete</span>
       <span class="ml-auto">{formatHotkey(hotkey)}</span>
     {/if}
   </div>
 
   {#if picker === 'filter'}
     <Picker label="Filter by type or app" entries={filterEntries} position="top-11 right-3" onpick={pickFilter} onclose={closePicker} />
+  {:else if picker === 'actions'}
+    <Picker label="Actions" entries={actionEntries} none={actionItem ? undefined : 'The item is no longer in the list'} position="right-3 bottom-9" onpick={pickAction} onclose={closePicker} />
   {/if}
 
   {#if qr}
@@ -1119,10 +1243,6 @@
   }
   .ai-mark {
     @apply absolute -top-1.5 -right-2 rounded px-0.5 text-[7px] leading-tight font-bold text-zinc-900;
-    background: var(--ai);
-  }
-  .ai-inline {
-    @apply ml-auto rounded px-1 text-[9px] font-bold text-zinc-900;
     background: var(--ai);
   }
   .sel {

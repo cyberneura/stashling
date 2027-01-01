@@ -48,3 +48,9 @@ pre,
   pointer-events: none;
   box-shadow: 0 4px 12px rgb(0 0 0 / 0.4);
 }
+
+/* The mark of everything that sends data to an AI provider, after its label. */
+.ai-inline {
+  @apply ml-auto rounded px-1 text-[9px] font-bold text-zinc-900;
+  background: var(--ai);
+}
