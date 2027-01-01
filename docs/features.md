@@ -9,6 +9,7 @@ it works on macOS and Windows.
 - [Paste from the history into the app you were using](#paste-from-the-history-into-the-app-you-were-using)
 - [Pin the items you use often](#pin-the-items-you-use-often)
 - [Find an item with several words](#find-an-item-with-several-words)
+- [Show only links, images, or one app's copies](#show-only-links-images-or-one-apps-copies)
 - [Fix the text before you paste it](#fix-the-text-before-you-paste-it)
 - [Actions on each item, with AI ones marked](#actions-on-each-item-with-ai-ones-marked)
 - [Run your own commands on an item](#run-your-own-commands-on-an-item)
@@ -52,6 +53,14 @@ When the history opens, the latest copy is still the selected item, so ↵ paste
 
 Type in the search field to narrow the list. With several words separated by spaces, only items that contain all of
 them stay, in any order.
+
+## Show only links, images, or one app's copies
+
+Press ⌘F (or click the funnel next to the search field) and choose a type (text, links or images) or the app the items
+were copied from. Type to narrow the choices, then press ↵. Open it again to combine a type with an app, and use the
+search field as usual within the result. A link is an item that is one http or https URL and nothing else; it also
+counts as text. The funnel turns blue and names the filter while it is on, and × clears it. The next time the history
+opens, it shows everything again.
 
 ## Fix the text before you paste it
 

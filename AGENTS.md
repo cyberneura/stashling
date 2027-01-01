@@ -18,6 +18,7 @@ chat and command execution are macOS only.
 src/                      Frontend (one index.html, routed by hash)
   App.svelte              #/buffer → BufferView, anything else → HistoryPanel
   lib/HistoryPanel.svelte History panel (search, list, hover actions, drag reordering, preview doubling as editor)
+  lib/Picker.svelte       List picked from with the keyboard, over the panel. Takes every key while open, so the panel's `onKeydown` returns early
   lib/BufferView.svelte   Copy buffer window
   lib/api.ts              invoke wrappers and types
 src-tauri/src/
@@ -74,6 +75,8 @@ skills/stashling/         Agent skill (linked from ~/.claude/skills/stashling)
   above the editor. They replace it with `execCommand('insertText')`, so ⌘Z undoes them
 - Pinned items (`items.pinned`) form their own group above the others: moving stays within the group and `prune` skips
   them. Results that the panel should show are selected by id (`reveal`), not as row 0, which may be a pinned item
+- The history filter (`store::Filter`) is applied in SQL before LIMIT / OFFSET; paging breaks if rows are dropped in the
+  frontend. An app is matched by `source_app_id`, and by name only for items recorded before ids were stored
 - Pause Recording is state (`kv`), not config: the watcher keeps advancing `last` while paused, and resuming marks the
   current change as `own_change`, so the last copy made while paused is never picked up. `ignored_apps` is checked
   before the clipboard is read. An entry goes by `id` (bundle identifier / executable name) because names are localized
