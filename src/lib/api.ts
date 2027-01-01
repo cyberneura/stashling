@@ -18,6 +18,10 @@ export type Item = {
 
 /** `id`: bundle identifier on macOS, executable file name on Windows. */
 export type AppName = { name: string; id?: string | null };
+/** `text` includes links; a link is an item that is one http(s) URL as a whole. */
+export type KindFilter = 'text' | 'link' | 'image';
+/** What of the history to list; null: no limit. */
+export type ItemFilter = { kind: KindFilter | null; app: AppName | null };
 export type UserCommand = { name: string; command: string };
 export type SshTarget = { name: string; host: string };
 export type CommandOutput = { stdout: string; stderr: string; code: number | null };
@@ -58,8 +62,8 @@ export type AboutInfo = { version: string; builtAt: number; zone: string | null 
 export type AppInfo = { hotkey: string; revolverNextHotkey: string; revolverPrevHotkey: string; accessibility: boolean; version: string };
 
 export const api = {
-  listItems: (query: string, offset: number, limit: number) =>
-    invoke<Item[]>('list_items', { query, offset, limit }),
+  listItems: (query: string, filter: ItemFilter, offset: number, limit: number) =>
+    invoke<Item[]>('list_items', { query, filter, offset, limit }),
   getItem: (id: number) => invoke<Item | null>('get_item', { id }),
   pasteItem: (id: number, paste: boolean) => invoke<PasteOutcome>('paste_item', { id, paste }),
   deleteItem: (id: number) => invoke<void>('delete_item', { id }),

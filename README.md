@@ -48,7 +48,7 @@ on its own.
 - Text and image history, stored locally (SQLite in `~/Library/Application Support/com.cyberneura.stashling/`).
   Copies marked as concealed or transient by password managers (the nspasteboard.org types) are not recorded.
 - Copying something that is already in the history moves it to the top instead of adding a duplicate.
-- Search (all space-separated terms must match), keyboard navigation and quick paste with ⌘1–⌘9.
+- Search (all space-separated terms must match), a filter by type and source app (⌘F), keyboard navigation and quick paste with ⌘1–⌘9.
 - Clear the history from the menu bar (**Clear History**) or Settings → General: the last 15 minutes, the last 24
   hours, or all. Stashling says how many items it will delete and asks first; there is no undo. With **Keep history
   for** (`keep_days`), items are also deleted once they are older than 1, 7, 30 or 90 days (checked at startup and
@@ -104,7 +104,7 @@ on its own.
   - **Delete**: click twice to delete the selected items.
 
   When only one item is selected, Revolver and Palette split it into lines. Images are skipped by Revolver,
-  Palette and Paste all. Only rows shown in the list stay selected (a search clears the others). Esc clears the
+  Palette and Paste all. Only rows shown in the list stay selected (a search or a filter clears the others). Esc clears the
   selection.
 
 - **OCR copy**: turn it on in Settings (or `ocr_copy_enabled` in `config.yaml`), then press ⇧⌘2 (`ocr_copy_hotkey`) from any app and
@@ -186,6 +186,7 @@ The chat window talks to an AI CLI on your Mac:
 | ⌘1 – ⌘9 | Paste the n-th item |
 | ⌘E | Move the cursor to the editor (Esc to go back) |
 | ⌘P | Pin to the top, or unpin |
+| ⌘F | Show only one type (text, links, images) or the items copied from one app |
 | ⌘⌫ | Delete |
 | Esc | Close |
 

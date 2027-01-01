@@ -5,12 +5,18 @@
   import { getCurrentWindow } from '@tauri-apps/api/window';
   import { tooltip } from './tooltip';
   import { isWindows, modKey, modLabel } from './platform';
-  import { api, errorText, formatHotkey, isTypeable, relativeTime, type CommandOutput, type Item, type SshTarget, type UserCommand } from './api';
+  import { api, errorText, formatHotkey, isTypeable, relativeTime, type AppName, type CommandOutput, type Item, type ItemFilter, type KindFilter, type SshTarget, type UserCommand } from './api';
+  import Picker, { type PickerEntry } from './Picker.svelte';
 
   const PAGE = 100;
 
   let items = $state<Item[]>([]);
   let query = $state('');
+  let filter = $state<ItemFilter>({ kind: null, app: null });
+  const filtering = $derived(filter.kind !== null || filter.app !== null);
+  /** The list open over the panel; it takes the keys while shown. */
+  let picker = $state<'filter' | null>(null);
+  let apps = $state<AppName[]>([]);
   let selected = $state(0);
   let hasMore = $state(true);
   let busyId = $state<number | null>(null);
@@ -153,14 +159,19 @@
   // or an old list are never appended to the current one.
   let loadSeq = 0;
   let loadingMore = false;
+  /** Resets not finished yet. Until then `fetched` counts rows of the list being replaced. */
+  let resets = 0;
+  /** The list was emptied and its replacement is not there yet (or could not be read). */
+  let unread = $state(false);
   /** Rows the server returned; differs from items.length when an edited row is kept. */
   let fetched = 0;
 
   /** `keepLoaded` reloads as many rows as are shown, so rows past the first page stay. */
   async function load(reset = true, keepLoaded = false) {
-    if (!reset && loadingMore) return;
+    if (!reset && (loadingMore || resets > 0)) return;
     const seq = reset ? ++loadSeq : loadSeq;
-    if (!reset) loadingMore = true;
+    if (reset) resets++;
+    else loadingMore = true;
     try {
       // Edits up to `seenSeq` are saved before the read; later ones, and ones whose
       // save failed, are laid over it.
@@ -168,13 +179,13 @@
       await flushSave();
       const offset = reset ? 0 : fetched;
       const limit = reset && keepLoaded ? Math.max(PAGE, fetched) : PAGE;
-      const page = await api.listItems(query, offset, limit);
+      const page = await api.listItems(query, filter, offset, limit);
       if (seq !== loadSeq) return;
       // The item to select is the first one below the pinned ones, or pinned itself, so
       // read on while the rows so far are all pinned and do not include it.
       let last = page;
       while (reset && wanted && last.length === limit && !page.some((i) => !i.pinned || i.id === wanted)) {
-        last = await api.listItems(query, page.length, limit);
+        last = await api.listItems(query, filter, page.length, limit);
         if (seq !== loadSeq) return;
         page.push(...last);
       }
@@ -200,10 +211,11 @@
           else editorEl?.blur();
         }
         items = page;
+        unread = false;
         const at = keep === null ? -1 : page.findIndex((i) => i.id === keep);
         if (at >= 0) selected = at;
         if (wanted !== null) {
-          // Not found when a search hides it; the first match is selected then.
+          // Not found when a search or a filter hides it; the first match is selected then.
           const target = wanted;
           wanted = null;
           if (!editing) {
@@ -228,6 +240,8 @@
       showNotice(errorText(e), true);
     } finally {
       if (!reset) loadingMore = false;
+      // Scrolling to the end was ignored during the reset.
+      else if (--resets === 0) tick().then(onListScroll);
     }
   }
 
@@ -260,6 +274,8 @@
         await flushSave();
         draft = null;
         query = '';
+        filter = { kind: null, app: null };
+        picker = null;
         selected = 0;
         menu = null;
         output = null;
@@ -309,11 +325,84 @@
 
   function onQueryInput() {
     clearTimeout(searchTimer);
-    searchTimer = setTimeout(() => {
-      if (!editing) selected = 0;
-      wanted = query ? null : 'newest';
-      load();
-    }, 120);
+    searchTimer = setTimeout(relist, 120);
+  }
+
+  /** Reads the list for what is searched and filtered now. */
+  function relist() {
+    clearTimeout(searchTimer);
+    if (!editing) selected = 0;
+    wanted = query || filtering ? null : 'newest';
+    return load();
+  }
+
+  const KINDS: { kind: KindFilter | null; label: string; icon: string }[] = [
+    { kind: null, label: 'All', icon: 'bi-collection' },
+    { kind: 'text', label: 'Text', icon: 'bi-text-left' },
+    { kind: 'link', label: 'Links', icon: 'bi-link-45deg' },
+    { kind: 'image', label: 'Images', icon: 'bi-image' },
+  ];
+  const sameApp = (a: AppName | null, b: AppName | null) =>
+    a === b || (!!a && !!b && a.id === b.id && a.name === b.name);
+  /** Different apps can share a name; the id tells them apart. */
+  const appLabel = (app: AppName) =>
+    app.id && apps.some((a) => a.name === app.name && a.id !== app.id) ? `${app.name} (${app.id})` : app.name;
+  const filterLabel = $derived(
+    [filter.kind && KINDS.find((k) => k.kind === filter.kind)?.label, filter.app && appLabel(filter.app)].filter(Boolean).join(' · ')
+  );
+  const filterEntries: PickerEntry[] = $derived([
+    ...KINDS.map((k) => ({
+      id: `kind:${k.kind ?? ''}`,
+      section: 'Type',
+      label: k.label,
+      icon: k.icon,
+      checked: filter.kind === k.kind,
+    })),
+    { id: 'app:', section: 'Copied from', label: 'Any app', icon: 'bi-window', checked: filter.app === null },
+    ...apps.map((app, i) => ({
+      id: `app:${i}`,
+      section: 'Copied from',
+      label: appLabel(app),
+      icon: 'bi-window',
+      checked: sameApp(filter.app, app),
+    })),
+  ]);
+
+  async function openFilter() {
+    // A running action can end with a dialog, which would open over the picker.
+    if (output || qr || picker || busyId !== null) return;
+    menu = null;
+    // Opened before the apps are read, so Esc and a second ⌘F find it open.
+    picker = 'filter';
+    try {
+      apps = await api.sourceApps();
+    } catch (e) {
+      // Filtering by type still works.
+      showNotice(errorText(e), true);
+    }
+  }
+
+  function closePicker() {
+    picker = null;
+    searchEl?.focus();
+  }
+
+  function pickFilter({ id }: PickerEntry) {
+    const value = id.slice(id.indexOf(':') + 1);
+    if (id.startsWith('kind:')) setFilter({ ...filter, kind: (value || null) as KindFilter | null });
+    else setFilter({ ...filter, app: value ? apps[Number(value)] : null });
+  }
+
+  function setFilter(next: ItemFilter) {
+    filter = next;
+    // Emptied at once: a key pressed before the new list is there must not act on the old one.
+    items = [];
+    fetched = 0;
+    hasMore = false;
+    unread = true;
+    clearChecked();
+    closePicker();
+    relist();
   }
 
   function scrollSelectedIntoView() {
@@ -530,13 +619,25 @@
 
   function onKeydown(e: KeyboardEvent) {
     if (e.isComposing) return;
+    const plainMod = modKey(e) && !e.shiftKey && !e.altKey;
+    // Also while a picker is open: WebView2 would open its find bar for Ctrl+F.
+    if (plainMod && e.key.toLowerCase() === 'f') {
+      e.preventDefault();
+      if (!e.repeat) openFilter();
+      return;
+    }
+    if (picker) {
+      // The picker handles its keys; Ctrl+P must still not reach WebView2, which would print.
+      if (plainMod && e.key.toLowerCase() === 'p') e.preventDefault();
+      return;
+    }
     if (qr && e.key === 'Escape') {
       e.preventDefault();
       closeQr();
       return;
     }
     // Before the editor's own keys: WebView2 would open its print dialog for Ctrl+P.
-    if (modKey(e) && !e.shiftKey && !e.altKey && e.key.toLowerCase() === 'p') {
+    if (plainMod && e.key.toLowerCase() === 'p') {
       e.preventDefault();
       if (current && !e.repeat && !output && !qr && busyId === null) togglePin(current);
       return;
@@ -547,6 +648,11 @@
         flushSave();
         searchEl?.focus();
       }
+      return;
+    }
+    // The same key press may have closed the picker, the editor or a dialog.
+    if (e.repeat && (e.key === 'Enter' || e.key === 'Escape')) {
+      e.preventDefault();
       return;
     }
     const item = current;
@@ -688,6 +794,25 @@
       spellcheck="false"
       autocomplete="off"
     />
+    <div class="flex items-center rounded-md text-xs {filtering ? 'bg-sky-700 text-white' : 'bg-zinc-800 text-zinc-300'}">
+      <button
+        class="flex items-center gap-1 rounded-md px-2 py-1 {filtering ? 'hover:bg-sky-600' : 'hover:bg-zinc-700'}"
+        use:tooltip={`Filter by type or app (${modLabel('F')})`} aria-label={`Filter by type or app (${modLabel('F')})`}
+        aria-haspopup="dialog"
+        onclick={openFilter}
+      >
+        <i class="bi {filtering ? 'bi-funnel-fill' : 'bi-funnel'}"></i>{#if filtering}<span class="max-w-40 truncate">{filterLabel}</span>{/if}
+      </button>
+      {#if filtering}
+        <button
+          class="rounded-md py-1 pr-2 pl-1 hover:bg-sky-600"
+          use:tooltip={"Show everything again"} aria-label="Clear the filter"
+          onclick={() => setFilter({ kind: null, app: null })}
+        >
+          <i class="bi bi-x-lg"></i>
+        </button>
+      {/if}
+    </div>
     {#if paused}
       <button
         class="flex items-center gap-1 rounded-md bg-red-700 px-2 py-1 text-xs whitespace-nowrap text-white hover:bg-red-600"
@@ -887,7 +1012,10 @@
         </div>
       {:else}
         <div class="p-6 text-center text-sm text-zinc-500">
-          {query ? 'No matches' : paused ? 'Recording is paused.' : 'Copy something and it shows up here.'}
+          {unread ? '' : query || filtering ? 'No matches' : paused ? 'Recording is paused.' : 'Copy something and it shows up here.'}
+          {#if filtering && !unread}
+            <div class="mt-2"><button class="btn text-zinc-200" onclick={() => setFilter({ kind: null, app: null })}>Clear the filter</button></div>
+          {/if}
         </div>
       {/each}
       {#if drag && drag.target === items.length}
@@ -945,10 +1073,14 @@
     {#if notice}
       <span class={notice.error ? 'text-red-400' : 'text-emerald-400'}>{notice.text}</span>
     {:else}
-      <span>↵ paste</span><span>{modLabel('↵')} copy</span><span>{modLabel('1–9')} quick paste</span><span>{modLabel('E')} edit</span><span>{modLabel('P')} pin</span><span>{modLabel('⌫')} delete</span>
+      <span>↵ paste</span><span>{modLabel('↵')} copy</span><span>{modLabel('1–9')} quick paste</span><span>{modLabel('E')} edit</span><span>{modLabel('P')} pin</span><span>{modLabel('F')} filter</span><span>{modLabel('⌫')} delete</span>
       <span class="ml-auto">{formatHotkey(hotkey)}</span>
     {/if}
   </div>
+
+  {#if picker === 'filter'}
+    <Picker label="Filter by type or app" entries={filterEntries} position="top-11 right-3" onpick={pickFilter} onclose={closePicker} />
+  {/if}
 
   {#if qr}
     <div class="absolute inset-0 z-50 flex items-center justify-center bg-black/60 p-6" onclick={closeQr} role="presentation">

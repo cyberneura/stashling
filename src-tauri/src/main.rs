@@ -592,6 +592,7 @@ fn buffer_copy(state: State<'_, AppState>) -> CmdResult<()> {
 fn list_items(
     state: State<'_, AppState>,
     query: String,
+    filter: store::Filter,
     offset: i64,
     limit: i64,
 ) -> CmdResult<Vec<Item>> {
@@ -599,7 +600,7 @@ fn list_items(
         .store
         .lock()
         .unwrap()
-        .list(&query, limit, offset)
+        .list(&query, &filter, limit, offset)
         .map_err(err)
 }
 

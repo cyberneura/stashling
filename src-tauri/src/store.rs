@@ -1,6 +1,6 @@
 use crate::source_app::SourceApp;
 use rusqlite::{params, Connection, OptionalExtension, Row};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -21,6 +21,37 @@ pub struct Item {
     pub copied_at: i64,
     pub pinned: bool,
 }
+
+/// Which items to list, besides the search text.
+#[derive(Debug, Clone, Default, Deserialize)]
+pub struct Filter {
+    pub kind: Option<KindFilter>,
+    pub app: Option<SourceApp>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum KindFilter {
+    /// Links included.
+    Text,
+    Link,
+    Image,
+}
+
+/// The characters of `char::is_whitespace`; SQLite's `trim` only drops spaces unless given others.
+macro_rules! blanks {
+    () => {
+        "char(9, 10, 11, 12, 13, 32, 133, 160, 5760, 8192, 8193, 8194, 8195, 8196, 8197, 8198, \
+         8199, 8200, 8201, 8202, 8232, 8233, 8239, 8287, 12288)"
+    };
+}
+
+/// The whole text, blanks around it aside, is one http(s) URL with a host.
+const IS_LINK: &str = concat!(
+    "kind = 'text' AND (lower(trim(text, ", blanks!(), ")) GLOB 'http://[^/?#]*'
+        OR lower(trim(text, ", blanks!(), ")) GLOB 'https://[^/?#]*')
+    AND trim(text, ", blanks!(), ") NOT GLOB '*[' || ", blanks!(), " || ']*'"
+);
 
 pub enum NewContent<'a> {
     Text(&'a str),
@@ -247,31 +278,45 @@ impl Store {
         Ok(out)
     }
 
-    pub fn list(&self, query: &str, limit: i64, offset: i64) -> rusqlite::Result<Vec<Item>> {
-        let q = query.trim();
-        if q.is_empty() {
-            let mut stmt = self.conn.prepare(&format!(
-                "SELECT {SELECT_COLS} FROM items ORDER BY {DISPLAY_ORDER} LIMIT ?1 OFFSET ?2"
-            ))?;
-            let rows = stmt.query_map(params![limit, offset], row_to_item)?;
-            return rows.collect();
+    pub fn list(&self, query: &str, filter: &Filter, limit: i64, offset: i64) -> rusqlite::Result<Vec<Item>> {
+        use rusqlite::types::Value;
+        let mut conds: Vec<String> = Vec::new();
+        let mut values: Vec<Value> = vec![limit.into(), offset.into()];
+        let mut bind = |v: &str| {
+            values.push(Value::from(v.to_string()));
+            format!("?{}", values.len())
+        };
+        match filter.kind {
+            Some(KindFilter::Text) => conds.push("kind = 'text'".into()),
+            Some(KindFilter::Link) => conds.push(IS_LINK.into()),
+            Some(KindFilter::Image) => conds.push("kind = 'image'".into()),
+            None => {}
         }
-        // Every whitespace-separated term must match (AND search).
-        let terms: Vec<String> = q
-            .split_whitespace()
-            .map(|t| format!("%{}%", escape_like(t)))
-            .collect();
-        let cond = (0..terms.len())
-            .map(|i| format!("text LIKE ?{} ESCAPE '\\'", i + 3))
-            .collect::<Vec<_>>()
-            .join(" AND ");
-        let sql = format!(
-            "SELECT {SELECT_COLS} FROM items WHERE kind = 'text' AND {cond}
-             ORDER BY {DISPLAY_ORDER} LIMIT ?1 OFFSET ?2"
-        );
-        let mut stmt = self.conn.prepare(&sql)?;
-        let mut values: Vec<rusqlite::types::Value> = vec![limit.into(), offset.into()];
-        values.extend(terms.into_iter().map(rusqlite::types::Value::from));
+        if let Some(app) = &filter.app {
+            // Items recorded before ids were stored have only the name.
+            let by_name = format!("(source_app_id IS NULL AND source_app = {})", bind(&app.name));
+            conds.push(match &app.id {
+                Some(id) => format!("(source_app_id = {} OR {by_name})", bind(id)),
+                None => by_name,
+            });
+        }
+        // Every whitespace-separated term must match (AND search). The kind is checked once, not
+        // per term: SQLite limits how many conditions can be chained.
+        if !query.trim().is_empty() {
+            conds.push("kind = 'text'".into());
+        }
+        for term in query.split_whitespace() {
+            let pattern = bind(&format!("%{}%", escape_like(term)));
+            conds.push(format!("text LIKE {pattern} ESCAPE '\\'"));
+        }
+        let filter_sql = if conds.is_empty() {
+            String::new()
+        } else {
+            format!("WHERE {}", conds.join(" AND "))
+        };
+        let mut stmt = self.conn.prepare(&format!(
+            "SELECT {SELECT_COLS} FROM items {filter_sql} ORDER BY {DISPLAY_ORDER} LIMIT ?1 OFFSET ?2"
+        ))?;
         let rows = stmt.query_map(rusqlite::params_from_iter(values), row_to_item)?;
         rows.collect()
     }
@@ -559,7 +604,7 @@ mod tests {
         add_text(&s, "a");
         add_text(&s, "b");
         // Act
-        let items = s.list("", 10, 0).unwrap();
+        let items = s.list("", &Filter::default(), 10, 0).unwrap();
         // Assert
         assert_eq!(texts(&items), vec!["b", "a"]);
     }
@@ -575,7 +620,7 @@ mod tests {
         // Assert
         assert!(!was_new);
         assert_eq!(again.id, first.id);
-        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["a", "b"]);
+        assert_eq!(texts(&s.list("", &Filter::default(), 10, 0).unwrap()), vec!["a", "b"]);
         assert_eq!(s.count().unwrap(), 2);
     }
 
@@ -588,8 +633,8 @@ mod tests {
         add_text(&s, "100% done");
         add_text(&s, "100 done");
         // Act
-        let both = s.list("hello world", 10, 0).unwrap();
-        let percent = s.list("100%", 10, 0).unwrap();
+        let both = s.list("hello world", &Filter::default(), 10, 0).unwrap();
+        let percent = s.list("100%", &Filter::default(), 10, 0).unwrap();
         // Assert
         assert_eq!(texts(&both), vec!["hello world"]);
         assert_eq!(texts(&percent), vec!["100% done"]);
@@ -605,7 +650,7 @@ mod tests {
         // Act: move c below a (to the bottom)
         s.move_item(c.id, Some(a.id)).unwrap();
         // Assert
-        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["b", "a", "c"]);
+        assert_eq!(texts(&s.list("", &Filter::default(), 10, 0).unwrap()), vec!["b", "a", "c"]);
     }
 
     #[test]
@@ -619,7 +664,7 @@ mod tests {
         s.move_item(a.id, None).unwrap(); // a, c, b
         s.move_item(b.id, Some(a.id)).unwrap(); // a, b, c
         // Assert
-        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["a", "b", "c"]);
+        assert_eq!(texts(&s.list("", &Filter::default(), 10, 0).unwrap()), vec!["a", "b", "c"]);
         let _ = c;
     }
 
@@ -635,7 +680,7 @@ mod tests {
             s.move_item(it.id, Some(top.id)).unwrap();
         }
         // Assert: top stays first, bottom last, newest inserted directly under top
-        let list = texts(&s.list("", 200, 0).unwrap());
+        let list = texts(&s.list("", &Filter::default(), 200, 0).unwrap());
         assert_eq!(list.first().unwrap(), "top");
         assert_eq!(list[1], "n79");
         assert_eq!(list.last().unwrap(), "bottom");
@@ -657,7 +702,7 @@ mod tests {
         let paths = s.delete_many(&[a.id, img.id, 9999]).unwrap();
         // Assert
         assert_eq!(paths, vec!["/img/x.png".to_string()]);
-        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["c"]);
+        assert_eq!(texts(&s.list("", &Filter::default(), 10, 0).unwrap()), vec!["c"]);
     }
 
     #[test]
@@ -668,7 +713,7 @@ mod tests {
         // Act
         s.add_many_at_top(&["1".into(), "2".into(), "3".into()]).unwrap();
         // Assert
-        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["1", "2", "3", "old"]);
+        assert_eq!(texts(&s.list("", &Filter::default(), 10, 0).unwrap()), vec!["1", "2", "3", "old"]);
     }
 
     #[test]
@@ -686,7 +731,7 @@ mod tests {
         let removed = s.prune(2).unwrap();
         // Assert
         assert_eq!(removed, vec!["/img/1.png".to_string()]);
-        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["c", "b"]);
+        assert_eq!(texts(&s.list("", &Filter::default(), 10, 0).unwrap()), vec!["c", "b"]);
     }
 
     #[test]
@@ -708,7 +753,7 @@ mod tests {
         // Assert
         assert!(removed.is_empty());
         assert!(s.image_path_in_use("/img/p.png").unwrap());
-        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["pinned", "", "c", "b"]);
+        assert_eq!(texts(&s.list("", &Filter::default(), 10, 0).unwrap()), vec!["pinned", "", "c", "b"]);
     }
 
     #[test]
@@ -726,7 +771,7 @@ mod tests {
         s.move_item(a.id, None).unwrap();
         // Assert
         assert!(!was_new && again.pinned);
-        let list = s.list("", 10, 0).unwrap();
+        let list = s.list("", &Filter::default(), 10, 0).unwrap();
         assert_eq!(texts(&list), vec!["a", "b edited", "new"]);
         assert_eq!(list.iter().map(|i| i.pinned).collect::<Vec<_>>(), vec![true, true, false]);
     }
@@ -743,7 +788,7 @@ mod tests {
         s.set_pinned(a.id, false).unwrap();
         // Assert
         assert!(!s.set_pinned(9999, true).unwrap());
-        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["a", "c", "b"]);
+        assert_eq!(texts(&s.list("", &Filter::default(), 10, 0).unwrap()), vec!["a", "c", "b"]);
     }
 
     #[test]
@@ -761,12 +806,12 @@ mod tests {
         s.move_item(a.id, Some(p1.id)).unwrap();
         s.move_item(p2.id, Some(c.id)).unwrap();
         // Assert
-        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["p1", "p2", "a", "c", "b"]);
+        assert_eq!(texts(&s.list("", &Filter::default(), 10, 0).unwrap()), vec!["p1", "p2", "a", "c", "b"]);
         // Act: within a group
         s.move_item(a.id, Some(c.id)).unwrap();
         s.move_item(p2.id, None).unwrap();
         // Assert
-        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["p2", "p1", "c", "a", "b"]);
+        assert_eq!(texts(&s.list("", &Filter::default(), 10, 0).unwrap()), vec!["p2", "p1", "c", "a", "b"]);
     }
 
     #[test]
@@ -778,7 +823,7 @@ mod tests {
         s.set_pinned(old.id, true).unwrap();
         add_text(&s, "note newest");
         // Act
-        let found = s.list("note", 10, 0).unwrap();
+        let found = s.list("note", &Filter::default(), 10, 0).unwrap();
         // Assert
         assert_eq!(texts(&found), vec!["note old", "note newest", "note new"]);
     }
@@ -813,7 +858,7 @@ mod tests {
         assert_eq!(found, vec![(image.id, 200)]);
         assert!(s.image_paths().unwrap().is_empty());
         assert_eq!(
-            texts(&s.list("", 10, 0).unwrap()),
+            texts(&s.list("", &Filter::default(), 10, 0).unwrap()),
             vec!["pinned", "copied while the question was open", "old, edited"]
         );
     }
@@ -863,7 +908,7 @@ mod tests {
         let removed = s.expire(100).unwrap();
         // Assert
         assert_eq!(removed, (1, vec![]));
-        assert_eq!(texts(&s.list("", 10, 0).unwrap()), vec!["pinned", "copied again", "kept"]);
+        assert_eq!(texts(&s.list("", &Filter::default(), 10, 0).unwrap()), vec!["pinned", "copied again", "kept"]);
     }
 
     #[test]
@@ -910,11 +955,11 @@ mod tests {
             .unwrap();
         // Act
         let s = Store::open(&path).unwrap();
-        let items = s.list("", 10, 0).unwrap();
+        let items = s.list("", &Filter::default(), 10, 0).unwrap();
         assert_eq!(s.clearable(Some(9)).unwrap(), vec![(items[0].id, 9)]);
         s.set_pinned(items[1].id, true).unwrap();
         drop(s);
-        let reopened = Store::open(&path).unwrap().list("", 10, 0).unwrap();
+        let reopened = Store::open(&path).unwrap().list("", &Filter::default(), 10, 0).unwrap();
         // Assert
         assert_eq!(texts(&items), vec!["new", "old"]);
         assert!(items.iter().all(|i| !i.pinned));
@@ -936,5 +981,144 @@ mod tests {
         // Assert
         assert!(!was_new);
         assert_eq!(again.id, a.id);
+    }
+
+    fn app(name: &str, id: Option<&str>) -> SourceApp {
+        SourceApp { name: name.into(), id: id.map(Into::into) }
+    }
+
+    fn by_kind(kind: KindFilter) -> Filter {
+        Filter { kind: Some(kind), app: None }
+    }
+
+    fn by_app(name: &str, id: Option<&str>) -> Filter {
+        Filter { kind: None, app: Some(app(name, id)) }
+    }
+
+    #[test]
+    fn links_are_texts_that_are_one_url_as_a_whole() {
+        // Arrange
+        let s = Store::open_in_memory().unwrap();
+        let links = [
+            "https://example.com/a?b=[c]*",
+            "http://localhost:3000",
+            " \n\thttps://example.com/trailing\r\n",
+            "\u{3000}HTTPS://EXAMPLE.COM\u{a0}\u{2003}",
+        ];
+        let others = [
+            "see https://example.com",
+            "https://example.com and more",
+            "https://a.example\nhttps://b.example",
+            "https://example.com\u{3000}メモ",
+            "https://example.com\u{2003}memo",
+            "https://",
+            "https://?q=foo",
+            "https:///path",
+            "ftp://example.com",
+            "httpsx://example.com",
+            "",
+        ];
+        for t in links.iter().chain(&others) {
+            add_text(&s, t);
+        }
+        s.add(NewContent::Image { path: "/img/a.png", hash: "h", width: 1, height: 1 }, None)
+            .unwrap();
+        // Act / Assert
+        let mut found = texts(&s.list("", &by_kind(KindFilter::Link), 100, 0).unwrap());
+        found.reverse();
+        assert_eq!(found, links);
+        assert_eq!(s.list("", &by_kind(KindFilter::Text), 100, 0).unwrap().len(), links.len() + others.len());
+        assert_eq!(s.list("", &by_kind(KindFilter::Image), 100, 0).unwrap().len(), 1);
+    }
+
+    #[test]
+    fn blanks_are_the_ones_rust_knows() {
+        // Arrange
+        let all: String = (0..=0x10FFFFu32).filter_map(char::from_u32).filter(|c| c.is_whitespace()).collect();
+        // Act
+        let sqlite: String = Store::open_in_memory()
+            .unwrap()
+            .conn
+            .query_row(concat!("SELECT ", blanks!()), [], |r| r.get(0))
+            .unwrap();
+        // Assert
+        assert_eq!(sqlite, all);
+    }
+
+    #[test]
+    fn a_search_of_many_terms_is_not_too_deep_for_sqlite() {
+        // Arrange
+        let s = Store::open_in_memory().unwrap();
+        add_text(&s, "a long text");
+        let filter = Filter { kind: Some(KindFilter::Text), app: None };
+        // Act
+        let found = s.list(&"long ".repeat(600), &filter, 100, 0);
+        // Assert
+        assert_eq!(texts(&found.unwrap()), ["a long text"]);
+    }
+
+    #[test]
+    fn an_app_is_matched_by_id_and_by_name_only_for_items_without_one() {
+        // Arrange
+        let s = Store::open_in_memory().unwrap();
+        let add = |text: &str, source: Option<SourceApp>| {
+            s.add(NewContent::Text(text), source.as_ref()).unwrap();
+        };
+        add("old", Some(app("Terminal", None)));
+        add("english", Some(app("Terminal", Some("com.apple.Terminal"))));
+        add("localized", Some(app("ターミナル", Some("com.apple.Terminal"))));
+        add("namesake", Some(app("Terminal", Some("org.example.terminal"))));
+        add("other", Some(app("Notes", None)));
+        add("unknown", None);
+        let list = |f: Filter| texts(&s.list("", &f, 100, 0).unwrap());
+        // Act / Assert
+        assert_eq!(
+            list(by_app("Terminal", Some("com.apple.Terminal"))),
+            ["localized", "english", "old"]
+        );
+        assert_eq!(list(by_app("Terminal", None)), ["old"]);
+        assert_eq!(list(by_app("Notes", None)), ["other"]);
+        assert!(list(by_app("Nope", Some("com.example.nope"))).is_empty());
+    }
+
+    #[test]
+    fn filters_and_search_terms_are_combined_before_paging() {
+        // Arrange: every third item is a link from Safari; a pinned one is among them
+        let s = Store::open_in_memory().unwrap();
+        let safari = app("Safari", Some("com.apple.Safari"));
+        let notes = app("Notes", Some("com.apple.Notes"));
+        for i in 0..30 {
+            let (text, source) = match i % 3 {
+                0 => (format!("https://example.com/page{i}"), &safari),
+                1 => (format!("page{i}"), &safari),
+                _ => (format!("https://example.com/page{i}"), &notes),
+            };
+            s.add(NewContent::Text(&text), Some(source)).unwrap();
+        }
+        let filter = Filter { kind: Some(KindFilter::Link), app: Some(safari) };
+        let all = s.list("", &filter, 100, 0).unwrap();
+        s.set_pinned(all.last().unwrap().id, true).unwrap();
+        // Act
+        let first = s.list("example page", &filter, 4, 0).unwrap();
+        let second = s.list("example page", &filter, 4, 4).unwrap();
+        let third = s.list("example page", &filter, 4, 8).unwrap();
+        // Assert
+        let paged: Vec<String> = [first, second, third].iter().flat_map(|p| texts(p)).collect();
+        let mut expected = vec!["https://example.com/page0".to_string()];
+        expected.extend((1..10).rev().map(|i| format!("https://example.com/page{}", i * 3)));
+        assert_eq!(paged, expected);
+        assert_eq!(texts(&s.list("page27", &filter, 100, 0).unwrap()), ["https://example.com/page27"]);
+    }
+
+    #[test]
+    fn the_filter_is_read_as_the_panel_sends_it() {
+        let f: Filter =
+            serde_json::from_str(r#"{"kind":"link","app":{"name":"Safari","id":"com.apple.Safari"}}"#).unwrap();
+        assert_eq!(f.kind, Some(KindFilter::Link));
+        assert_eq!(f.app, Some(app("Safari", Some("com.apple.Safari"))));
+        let none: Filter = serde_json::from_str(r#"{"kind":null,"app":null}"#).unwrap();
+        assert!(none.kind.is_none() && none.app.is_none());
+        let old: Filter = serde_json::from_str(r#"{"kind":null,"app":{"name":"Notes","id":null}}"#).unwrap();
+        assert_eq!(old.app, Some(app("Notes", None)));
     }
 }
