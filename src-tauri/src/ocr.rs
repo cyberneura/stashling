@@ -1,5 +1,5 @@
 //! OCR copy: the user selects an area with the system `screencapture -i`, and the
-//! text in it is read with the Vision framework.
+//! text in it is read with the Vision framework. Images of the history are read the same way.
 
 use objc2::rc::autoreleasepool;
 use objc2::AnyThread;
@@ -83,8 +83,8 @@ pub fn stop_capture() {
 }
 
 /// Recognised lines, in the order Vision reports them (in practice top to bottom).
-fn recognize_text(path: &Path) -> Result<Vec<String>, String> {
-    let path = path.to_str().ok_or("The capture path is not UTF-8")?;
+pub fn recognize_text(path: &Path) -> Result<Vec<String>, String> {
+    let path = path.to_str().ok_or("The image path is not UTF-8")?;
     // Called from a plain thread, which has no autorelease pool of its own.
     autoreleasepool(|_| {
         let url = NSURL::fileURLWithPath(&NSString::from_str(path));

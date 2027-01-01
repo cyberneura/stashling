@@ -78,11 +78,12 @@ on its own.
 | ▦ | Show the text as a 2D code (QR code) | No |
 | 文A | Translate (Japanese ↔ English by default) | **AI** |
 | 💬 | Chat about the text with Claude Code, Codex or fm (see below) | **AI** |
+| T | Images, macOS: add the text in the image as a new item (read on your Mac with Vision; Japanese and English) | No |
 | 📌 | Pin to the top, or unpin | No |
 | 🗑 | Delete | No |
 
   Every action that sends the text to an AI provider has a gold **AI** badge, so you do not send secrets by accident.
-  Results of split and translate are added at the top and the original is kept. As with copying, a result
+  Results of split, translate and the text of an image are added at the top and the original is kept. As with copying, a result
   identical to an existing item moves that item to the top instead of adding a duplicate.
 
 - **Editing**: the preview on the right is an editor. Click it and type; changes are saved as you go (⌘E moves the
@@ -112,6 +113,9 @@ on its own.
   and added to the history. The notification shows only the number of characters, and the captured image is
   deleted right away. Screen Recording permission is required.
 
+- **Copy text** (macOS), above the preview of an image, reads the text in an image that is already in the history and adds it
+  as a new item. It needs no permission, and OCR copy does not have to be turned on.
+
 - **Copy buffer**: turn on "Save copies to the copy buffer" (menu bar or the panel header). Every text you copy is
   appended to the buffer, one per line. Open the buffer window to edit it, copy it all, or export it to a file.
 
@@ -135,7 +139,7 @@ macOS; on Windows these differ:
 - Type uses the active keyboard layout (on macOS the US layout).
 - Data is in `%APPDATA%\com.cyberneura.stashling\`, the configuration in `%USERPROFILE%\.config\stashling\config.yaml`.
 - Launch at Login is the `Stashling` value in the user's `Run` registry key.
-- Not available on Windows: **OCR copy**, the **AI chat**, **Run a command** (`commands` in `config.yaml`),
+- Not available on Windows: **OCR copy**, **Copy text** of an image, the **AI chat**, **Run a command** (`commands` in `config.yaml`),
   `config_override_command` (set the API key in `config.yaml` or in `OPENAI_API_KEY` / `ANTHROPIC_API_KEY`), the
   Permissions pane, and "Install Command Line Tool…". The command line itself works: run
   `%LOCALAPPDATA%\Stashling\stashling.exe add "some text"`. A terminal does not wait for it, so its message can

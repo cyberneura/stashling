@@ -909,6 +909,34 @@ async fn translate_item(app: AppHandle, id: i64) -> CmdResult<Item> {
         .ok_or_else(|| "nothing added".into())
 }
 
+/// Adds the text in an image item as a new item. Only the stored file is read, so this needs
+/// neither the Screen Recording permission nor `ocr_copy_enabled`.
+#[tauri::command]
+async fn image_text_item(app: AppHandle, id: i64) -> CmdResult<Item> {
+    let state = app.state::<AppState>();
+    let path = load_item(&state, id)?
+        .image_path
+        .ok_or("This action works on images only")?;
+    let lines = tauri::async_runtime::spawn_blocking(move || {
+        let path = Path::new(&path);
+        if !path.exists() {
+            return Err("The image file is no longer there".to_string());
+        }
+        ocr::recognize_text(path)
+    })
+    .await
+    .map_err(err)??;
+    let text = lines.join("\n");
+    if text.trim().is_empty() {
+        return Err("No text found in this image".into());
+    }
+    // Deleted meanwhile (e.g. by Clear History): its content must not come back as text.
+    load_item(&state, id)?;
+    add_texts(&app, &state, &[text])?
+        .pop()
+        .ok_or_else(|| "nothing added".into())
+}
+
 #[tauri::command]
 fn chat_item(app: AppHandle, state: State<'_, AppState>, id: i64) -> CmdResult<()> {
     if cfg!(windows) {
@@ -2244,6 +2272,7 @@ fn main() -> std::process::ExitCode {
             smart_join_text,
             qr_code_svg,
             translate_item,
+            image_text_item,
             chat_item,
             list_commands,
             run_command,
